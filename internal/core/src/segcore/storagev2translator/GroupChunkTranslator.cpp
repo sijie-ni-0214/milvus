@@ -20,6 +20,7 @@
 #include <folly/coro/WithCancellation.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -39,6 +40,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/GroupChunk.h"
+#include "common/RequestTrace.h"
 #include "common/Types.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
@@ -149,6 +151,7 @@ GroupChunkTranslator::GroupChunkTranslator(
       load_priority_(load_priority) {
     AssertInfo(insert_files_.size() == row_group_meta_list_.size(),
                "[StorageV2] Files must match row group metadata");
+    auto t_body_start = std::chrono::steady_clock::now();
     // Build prefix sum for O(1) lookup in get_cid_from_file_and_row_group_index
     file_row_group_prefix_sum_.reserve(row_group_meta_list_.size() + 1);
     file_row_group_prefix_sum_.push_back(
@@ -159,6 +162,7 @@ GroupChunkTranslator::GroupChunkTranslator(
         file_row_group_prefix_sum_.push_back(file_row_group_prefix_sum_.back() +
                                              file_metas.size());
     }
+    auto t_prefix_done = std::chrono::steady_clock::now();
 
     // Collect row group sizes and row counts
     std::vector<int64_t> row_group_row_counts;
@@ -171,6 +175,7 @@ GroupChunkTranslator::GroupChunkTranslator(
             row_group_row_counts.push_back(row_group_meta.Get(i).row_num());
         }
     }
+    auto t_row_group_vectors_done = std::chrono::steady_clock::now();
 
     // Build cell mapping: cells DO NOT span files — each cell's row groups
     // come entirely from one file. Derive row-groups-per-cell from the
@@ -199,6 +204,7 @@ GroupChunkTranslator::GroupChunkTranslator(
         }
         global_rg_offset += file_rg_count;
     }
+    auto t_cell_ranges_done = std::chrono::steady_clock::now();
 
     size_t num_cells = meta_.cell_row_group_ranges_.size();
 
@@ -222,6 +228,7 @@ GroupChunkTranslator::GroupChunkTranslator(
         meta_.num_rows_until_chunk_.push_back(cumulative_rows);
         meta_.chunk_memory_size_.push_back(cell_size);
     }
+    auto t_chunk_meta_done = std::chrono::steady_clock::now();
 
     if (!(meta_.num_rows_until_chunk_.back() == column_group_info_.row_count)) {
         ThrowInfo(
@@ -242,6 +249,7 @@ GroupChunkTranslator::GroupChunkTranslator(
         num_cells,
         cell_target_size_bytes);
 
+    auto t_overhead_start = std::chrono::steady_clock::now();
     // This legacy loader always uses synchronous workers. In async mode its
     // scratch remains request-local rather than borrowing admission limits.
     if (!milvus::storage::LoadAsyncReadEnabled() &&
@@ -269,6 +277,37 @@ GroupChunkTranslator::GroupChunkTranslator(
                               max_file_runtime_unit})
                     : std::nullopt};
     }
+    auto t_overhead_done = std::chrono::steady_clock::now();
+    LOG_INFO(
+        "[xxx] translator {} ctor detail, file_count={}, field_count={}, "
+        "row_group_count={}, cell_count={}, warmup_policy={}, storage_type={}, "
+        "prefix_sum={}ms, row_group_vectors={}ms, cell_ranges={}ms, "
+        "chunk_meta={}ms, overhead={}ms, body_total={}ms",
+        key_,
+        insert_files_.size(),
+        field_metas_.size(),
+        total_row_groups,
+        num_cells,
+        static_cast<int>(meta_.cache_warmup_policy),
+        static_cast<int>(meta_.storage_type),
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_prefix_done -
+                                                              t_body_start)
+            .count(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            t_row_group_vectors_done - t_prefix_done)
+            .count(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            t_cell_ranges_done - t_row_group_vectors_done)
+            .count(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            t_chunk_meta_done - t_cell_ranges_done)
+            .count(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_overhead_done -
+                                                              t_overhead_start)
+            .count(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_overhead_done -
+                                                              t_body_start)
+            .count());
 }
 
 GroupChunkTranslator::~GroupChunkTranslator() {
@@ -366,6 +405,7 @@ folly::coro::Task<std::vector<
     std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>>>
 GroupChunkTranslator::get_cells_async(
     milvus::OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    const auto t1 = std::chrono::high_resolution_clock::now();
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -493,6 +533,17 @@ GroupChunkTranslator::get_cells_async(
         cells.emplace_back(cid, std::move(it->second));
     }
 
+    const auto t2 = std::chrono::high_resolution_clock::now();
+    const auto d =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
+
+    LOG_INFO(
+        "[sss] group chunk trans get cells. traceID: {}, key: {}, duration: "
+        "{}, cid size: {}",
+        milvus::tracer::GetRequestTraceID(ctx),
+        key_,
+        d,
+        cids.size());
     co_return cells;
 }
 

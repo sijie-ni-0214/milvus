@@ -16,16 +16,19 @@
 
 #pragma once
 
+#include <chrono>
 #include <folly/futures/Future.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "common/RequestTrace.h"
 #include "exec/Driver.h"
 #include "exec/expression/Expr.h"
 #include "exec/operator/Operator.h"
 #include "exec/QueryContext.h"
+#include "log/Log.h"
 #include "monitor/QueryMetrics.h"
 
 namespace milvus {
@@ -74,14 +77,40 @@ class PhyMvccNode : public Operator {
     PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
                       prefetch_pool) override {
         auto self = std::static_pointer_cast<PhyMvccNode>(shared_from_this());
+        auto* query_context =
+            self->operator_context_->get_exec_context()->get_query_context();
+        auto search_info = query_context->get_search_info();
+        auto trace_id =
+            milvus::tracer::GetTraceIDAsHexStr(&search_info.trace_ctx_);
+        if (trace_id.empty()) {
+            trace_id = milvus::tracer::GetRequestTraceID(
+                query_context->get_op_context());
+        }
         const auto submit_time = std::chrono::steady_clock::now();
         prefetch_future_.emplace(
-            folly::via(prefetch_pool.get(), [self, submit_time]() {
+            folly::via(prefetch_pool.get(), [self, trace_id, submit_time]() {
+                milvus::tracer::ScopedRequestTraceID trace_scope(trace_id);
                 const auto started = milvus::monitor::QueryStageClock::now();
                 auto* query_context =
                     self->operator_context_->get_exec_context()
                         ->get_query_context();
                 auto* op_context = query_context->get_op_context();
+                milvus::tracer::ScopedOpContextTraceID op_trace(op_context,
+                                                                trace_id);
+                const auto start_time = std::chrono::steady_clock::now();
+                const auto queue_duration_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        start_time - submit_time)
+                        .count();
+                LOG_INFO(
+                    "[sss][www] milvus prefetch task start, traceID: {}, pool: "
+                    "{}, task: {}, segment: {}, field: {}, queueDurationUs: {}",
+                    trace_id,
+                    "MILVUS_PREFETCH",
+                    "mvcc",
+                    self->segment_->get_segment_id(),
+                    TimestampFieldID.get(),
+                    queue_duration_us);
                 milvus::monitor::ObserveQueryStage(
                     milvus::monitor::QueryStage::MvccPrefetchQueue,
                     started - submit_time);

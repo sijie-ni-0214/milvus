@@ -476,6 +476,7 @@ func NewSegment(ctx context.Context,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (Segment, error) {
+	newSegmentStart := time.Now()
 	/*
 		CStatus
 		NewSegment(CCollection collection, uint64_t segment_id, SegmentType seg_type, CSegmentInterface* newSegment);
@@ -484,10 +485,24 @@ func NewSegment(ctx context.Context,
 		return NewL0Segment(collection, segmentType, version, loadInfo)
 	}
 
+	logger := mlog.With(
+		mlog.FieldCollectionID(loadInfo.GetCollectionID()),
+		mlog.FieldPartitionID(loadInfo.GetPartitionID()),
+		mlog.FieldSegmentID(loadInfo.GetSegmentID()),
+		mlog.String("segmentType", segmentType.String()),
+		mlog.String("level", loadInfo.GetLevel().String()),
+	)
+
+	newBaseSegmentStart := time.Now()
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
 	if err != nil {
+		logger.Warn(ctx, "[xxx] new base segment failed",
+			mlog.Duration("newBaseSegmentDuration", time.Since(newBaseSegmentStart)),
+			mlog.Duration("totalDuration", time.Since(newSegmentStart)),
+			mlog.Err(err))
 		return nil, err
 	}
+	newBaseSegmentDuration := time.Since(newBaseSegmentStart)
 
 	var locker *state.LoadStateLock
 	switch segmentType {
@@ -499,19 +514,26 @@ func NewSegment(ctx context.Context,
 		return nil, merr.WrapErrServiceInternalMsg("illegal segment type %d when create segment %d", segmentType, loadInfo.GetSegmentID())
 	}
 
-	logger := mlog.With(
-		mlog.FieldCollectionID(loadInfo.GetCollectionID()),
-		mlog.FieldPartitionID(loadInfo.GetPartitionID()),
-		mlog.FieldSegmentID(loadInfo.GetSegmentID()),
-		mlog.String("segmentType", segmentType.String()),
-		mlog.String("level", loadInfo.GetLevel().String()),
-	)
-
 	var csegment segcore.CSegment
+	pool := GetDynamicPool()
 	submitTime := time.Now()
-	if _, err := GetDynamicPool().Submit(func() (any, error) {
-		createPoolWait.Observe(time.Since(submitTime), stage.Success)
+	var workerStart time.Time
+	var createCSegmentDuration time.Duration
+	logger.Info(ctx, "[xxx] submit create segment",
+		mlog.Duration("newBaseSegmentDuration", newBaseSegmentDuration),
+		mlog.Duration("elapsed", submitTime.Sub(newSegmentStart)),
+		mlog.Any("poolRunning", pool.Running()),
+		mlog.Any("poolCapacity", pool.Cap()))
+	if _, err := pool.Submit(func() (any, error) {
+		workerStart = time.Now()
+		logger.Info(ctx, "[xxx] create segment worker start",
+			mlog.Duration("queueWait", workerStart.Sub(submitTime)),
+			mlog.Duration("elapsed", workerStart.Sub(newSegmentStart)),
+			mlog.Any("poolRunning", pool.Running()),
+			mlog.Any("poolCapacity", pool.Cap()))
+		createPoolWait.Observe(workerStart.Sub(submitTime), stage.Success)
 		var err error
+		createCSegmentStart := time.Now()
 		csegment, err = collection.CreateCSegment(&segcore.CreateCSegmentRequest{
 			SegmentID:    loadInfo.GetSegmentID(),
 			SegmentType:  segmentType,
@@ -519,12 +541,36 @@ func NewSegment(ctx context.Context,
 			LoadInfo:     loadInfo,
 			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
 		})
+		createCSegmentDuration = time.Since(createCSegmentStart)
+		if err != nil {
+			logger.Warn(ctx, "[xxx] CreateCSegment failed",
+				mlog.Duration("createCSegmentDuration", createCSegmentDuration),
+				mlog.Duration("workerDuration", time.Since(workerStart)),
+				mlog.Err(err))
+			return nil, err
+		}
+
+		logger.Info(ctx, "[xxx] CreateCSegment done",
+			mlog.Duration("createCSegmentDuration", createCSegmentDuration),
+			mlog.Duration("workerDuration", time.Since(workerStart)))
 		return nil, err
 	}).Await(); err != nil {
-		logger.Warn(ctx, "create segment failed", mlog.Err(err))
+		logger.Warn(ctx, "create segment failed",
+			mlog.Duration("poolTotalDuration", time.Since(submitTime)),
+			mlog.Duration("totalDuration", time.Since(newSegmentStart)),
+			mlog.Err(err))
 		return nil, err
 	}
-	logger.Debug(ctx, "create segment done")
+	createSegmentDoneTime := time.Now()
+	createSegmentDoneFields := []mlog.Field{
+		mlog.Duration("poolTotalDuration", createSegmentDoneTime.Sub(submitTime)),
+		mlog.Duration("createCSegmentDuration", createCSegmentDuration),
+		mlog.Duration("elapsed", createSegmentDoneTime.Sub(newSegmentStart)),
+	}
+	if !workerStart.IsZero() {
+		createSegmentDoneFields = append(createSegmentDoneFields, mlog.Duration("queueWait", workerStart.Sub(submitTime)))
+	}
+	logger.Info(ctx, "[xxx] create segment done", createSegmentDoneFields...)
 
 	segment := &LocalSegment{
 		baseSegment:        base,
@@ -550,8 +596,15 @@ func NewSegment(ctx context.Context,
 	createInitialize.Observe(time.Since(initializeSegmentStart), stage.Outcome(initializeErr))
 	if err := initializeErr; err != nil {
 		csegment.Release()
+		logger.Warn(ctx, "[xxx] initialize segment failed",
+			mlog.Duration("initializeSegmentDuration", time.Since(initializeSegmentStart)),
+			mlog.Duration("totalDuration", time.Since(newSegmentStart)),
+			mlog.Err(err))
 		return nil, err
 	}
+	logger.Info(ctx, "[xxx] initialize segment done",
+		mlog.Duration("initializeSegmentDuration", time.Since(initializeSegmentStart)),
+		mlog.Duration("totalDuration", time.Since(newSegmentStart)))
 	return segment, nil
 }
 

@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -79,6 +80,9 @@ func NewSearchTask(ctx context.Context,
 	req *querypb.SearchRequest,
 	serverID int64,
 ) *SearchTask {
+	if requestID := req.GetReq().GetBase().GetMsgID(); requestID != 0 {
+		ctx = contextutil.WithRequestID(ctx, strconv.FormatInt(requestID, 10))
+	}
 	ctx, span := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "schedule")
 	return &SearchTask{
 		ctx:              ctx,
@@ -150,6 +154,25 @@ func (t *SearchTask) PreExecute() error {
 		username).
 		Observe(inQueueDurationMS)
 
+	mlog.Info(t.ctx, "qn scheduler task start",
+		mlog.Duration("queueDuration", inQueueDuration),
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.String("scope", t.req.GetScope().String()),
+		mlog.Int("segmentNum", len(t.req.GetSegmentIDs())),
+		mlog.Int64("nq", t.req.GetReq().GetNq()),
+		mlog.Int64("topK", t.req.GetReq().GetTopk()))
+
+	mlog.Info(t.ctx, "search task pre execute",
+		mlog.Duration("queueDuration", inQueueDuration),
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.String("scope", t.req.GetScope().String()),
+		mlog.Int("segmentNum", len(t.req.GetSegmentIDs())),
+		mlog.Int64s("segmentIDs", t.req.GetSegmentIDs()),
+		mlog.Int64("nq", t.nq),
+		mlog.Int64("topK", t.topk),
+		mlog.Int("mergedTaskNum", len(t.others)+1),
+		mlog.Bool("filterOnly", t.req.GetFilterOnly()))
+
 	// Execute merged task's PreExecute.
 	for _, subTask := range t.others {
 		err := subTask.PreExecute()
@@ -192,6 +215,15 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		totalTimer.End(retErr)
 	}()
 
+	mlog.Info(t.ctx, "search task execute start",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.String("scope", t.req.GetScope().String()),
+		mlog.Int("segmentNum", len(t.req.GetSegmentIDs())),
+		mlog.Int64s("segmentIDs", t.req.GetSegmentIDs()),
+		mlog.Int64("nq", t.nq),
+		mlog.Int64("topK", t.topk),
+		mlog.Int("mergedTaskNum", len(t.others)+1),
+		mlog.Bool("filterOnly", t.req.GetFilterOnly()))
 	if t.scheduleSpan != nil {
 		t.scheduleSpan.End()
 	}
@@ -247,6 +279,11 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	)
 	searchStart := time.Now()
 	searchTimer := taskSegmentSearch.Begin()
+	mlog.Info(t.ctx, "search task segment search start",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.String("scope", req.GetScope().String()),
+		mlog.Int("segmentNum", len(req.GetSegmentIDs())),
+		mlog.Int64s("segmentIDs", req.GetSegmentIDs()))
 	if selected != nil {
 		searchedSegments = selected
 		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
@@ -276,9 +313,19 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	}
 	defer segments.DeleteSearchResults(results)
 	if err != nil {
+		mlog.Warn(t.ctx, "search task segment search failed",
+			mlog.FieldCollectionID(t.collection.ID()),
+			mlog.Duration("duration", time.Since(searchStart)),
+			mlog.Int("searchedSegmentNum", len(searchedSegments)),
+			mlog.Err(err))
 		return err
 	}
 	timing.segmentSearch = time.Since(searchStart)
+	mlog.Info(t.ctx, "search task segment search done",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.Duration("duration", timing.segmentSearch),
+		mlog.Int("searchedSegmentNum", len(searchedSegments)),
+		mlog.Int("resultNum", len(results)))
 
 	// In filter-only mode, extract filter statistics and return early.
 	// This supports two-stage search: stage-1 collects per-segment valid
@@ -364,6 +411,11 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	reduceTimer := taskReduceTotal.Begin()
 	reduceStageStart := time.Now()
 	defer func() { covered += time.Since(reduceStageStart); reduceTimer.End(retErr) }()
+	mlog.Info(t.ctx, "search task reduce start",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.Int("resultNum", len(results)),
+		mlog.Int("searchedSegmentNum", len(searchedSegments)))
+
 	// Mutates results in place; must run before Arrow export.
 	prepareExportStart := time.Now()
 	exportPrepareTimer := taskPrepareExport.Begin()
@@ -505,6 +557,11 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		mlog.Duration("decodeOutputFields", timing.reduce.decodeOutputFields),
 		mlog.Duration("encodeResult", timing.reduce.encodeResult),
 		mlog.Duration("total", timing.total))
+	mlog.Info(t.ctx, "search task reduce done",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.Duration("duration", time.Since(reduceStageStart)),
+		mlog.Int("resultNum", len(results)),
+		mlog.Int("mergedTaskNum", len(t.others)+1))
 
 	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
 	// heap merge + Late Materialization + proto marshal), aligned with the
@@ -515,6 +572,9 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		metrics.ReduceSegments,
 		metrics.BatchReduce).
 		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
+	mlog.Info(t.ctx, "search task execute done",
+		mlog.FieldCollectionID(t.collection.ID()),
+		mlog.Duration("duration", time.Since(wallStart)))
 	return nil
 }
 

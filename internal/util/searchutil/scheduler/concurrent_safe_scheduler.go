@@ -310,7 +310,16 @@ func (s *scheduler) exec() {
 			return
 		}
 
+		submitTime := time.Now()
+		poolName := "qn_read_pool"
+		if queued.Task.IsGpuIndex() {
+			poolName = "qn_gpu_read_pool"
+		}
 		s.getPool(queued.Task).Submit(func() (any, error) {
+			mlog.Info(context.TODO(), "qn scheduler pool task start",
+				mlog.String("pool", poolName),
+				mlog.Duration("queueDuration", time.Since(submitTime)),
+				mlog.Int64("nq", queued.Task.NQ()))
 			// Drop members canceled or past their individual deadline/queue budget
 			// between dequeue and execution. Members that
 			// are dropped here have already been completed with their own
