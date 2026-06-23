@@ -11866,4 +11866,31 @@ ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
         this->prefetch_chunks_locked(op_ctx, field_id);
     }
 }
+
+void
+ChunkedSegmentSealedImpl::Prewarm(
+    milvus::OpContext* op_ctx,
+    const std::vector<FieldId>& requested_field_ids) const {
+    std::vector<FieldId> field_ids = requested_field_ids;
+    if (field_ids.empty()) {
+        auto published = CapturePublishedState();
+        if (published != nullptr && published->fields != nullptr) {
+            field_ids = published->fields->get_field_ids();
+        }
+    }
+
+    auto runtime = CaptureRuntimeResourceState();
+    for (auto field_id : field_ids) {
+        prefetch_chunks(op_ctx, field_id);
+        if (runtime == nullptr) {
+            continue;
+        }
+        for (const auto& entry : runtime->indexes.Entries(field_id)) {
+            auto reader = runtime->indexes.CreateIndexReader(op_ctx, entry.key);
+            if (reader) {
+                reader->Prefetch();
+            }
+        }
+    }
+}
 }  // namespace milvus::segcore
