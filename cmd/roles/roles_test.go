@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storagev2"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -250,5 +251,43 @@ func TestWaitForAllComponentsReadyLogsBeforeCancel(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.True(t, mr.startupCanceledBySignal.Load())
 		assert.Contains(t, loggedBeforeCancel, "components are not ready before closing")
+	})
+}
+
+func TestEnableEmbeddedQueryNodeIfNeeded(t *testing.T) {
+	labelKey := sessionutil.NewServerLabel(typeutil.QueryNodeRole, sessionutil.LabelStreamingNodeEmbeddedQueryNode)
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Setenv(labelKey, "")
+		roles := NewMilvusRoles()
+		roles.EnableStreamingNode = true
+
+		roles.enableEmbeddedQueryNodeIfNeeded(false)
+
+		assert.False(t, roles.EnableQueryNode)
+		assert.Empty(t, os.Getenv(labelKey))
+	})
+
+	t.Run("enable embedded querynode", func(t *testing.T) {
+		t.Setenv(labelKey, "")
+		roles := NewMilvusRoles()
+		roles.EnableStreamingNode = true
+
+		roles.enableEmbeddedQueryNodeIfNeeded(true)
+
+		assert.True(t, roles.EnableQueryNode)
+		assert.Equal(t, "1", os.Getenv(labelKey))
+	})
+
+	t.Run("keep explicit querynode", func(t *testing.T) {
+		t.Setenv(labelKey, "")
+		roles := NewMilvusRoles()
+		roles.EnableStreamingNode = true
+		roles.EnableQueryNode = true
+
+		roles.enableEmbeddedQueryNodeIfNeeded(true)
+
+		assert.True(t, roles.EnableQueryNode)
+		assert.Empty(t, os.Getenv(labelKey))
 	})
 }

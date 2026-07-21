@@ -26,6 +26,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ReplicaNumberByResourceGroup is the layout a load request asks for: how
@@ -52,6 +54,11 @@ func AssignReplica(ctx context.Context, m *meta.Meta, resourceGroups []string, r
 		}
 	}
 
+	var sqNodesByRG map[string]typeutil.UniqueSet
+	if !extension.FormInstalled() && checkNodeNum && paramtable.Get().QueryCoordCfg.EnableSQNServeSegments.GetAsBool() {
+		sqNodesByRG = snmanager.StaticStreamingNodeManager.GetStreamingQueryNodeIDsByResourceGroup()
+	}
+
 	// TODO: !!!Warning, ResourceManager and ReplicaManager doesn't protected with each other in concurrent operation.
 	// 1. replica1 got rg1's node snapshot but doesn't spawn finished.
 	// 2. rg1 is removed.
@@ -65,10 +72,11 @@ func AssignReplica(ctx context.Context, m *meta.Meta, resourceGroups []string, r
 			return nil, err
 		}
 
-		if num > len(nodes) {
+		availableNodeNum := len(nodes) + sqNodesByRG[rgName].Len()
+		if num > availableNodeNum {
 			mlog.Warn(ctx, "failed to check resource group", mlog.Err(err))
 			if checkNodeNum {
-				err := merr.WrapErrResourceGroupNodeNotEnough(rgName, len(nodes), num)
+				err := merr.WrapErrResourceGroupNodeNotEnough(rgName, availableNodeNum, num)
 				return nil, err
 			}
 		}
