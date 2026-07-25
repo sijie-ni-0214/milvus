@@ -43,7 +43,7 @@ func (r *Registry) Observe(ctx context.Context, event Event) {
 
 var (
 	defaultMetricsObserver = NewMetricsObserver()
-	defaultRegistry        = NewRegistry(LogObserver{}, defaultMetricsObserver)
+	defaultRegistry        = NewRegistry(LogObserver{}, defaultMetricsObserver, newDefaultRecoveryLogObserver())
 )
 
 func Register(observer Observer) {

@@ -302,17 +302,42 @@ func (b *DefaultBalancer) Reconcile(ctx context.Context) (retErr error) {
 	reader := newPlanningContext(b.cache)
 	reader.deferOptimization = updating
 	reader.boundedBatch = true
-	reconcileSnapshot.Observe(time.Since(snapshotStartedAt), stage.Success)
+	snapshotDuration := time.Since(snapshotStartedAt)
+	reconcileSnapshot.Observe(snapshotDuration, stage.Success)
 	dirty, err := b.readSchemaVersions(ctx, reader, dirty)
 	planStartedAt := time.Now()
 	plan := b.policy.Plan(reader, dirty)
-	reconcilePlan.Observe(time.Since(planStartedAt), stage.Outcome(err))
+	planDuration := time.Since(planStartedAt)
+	reconcilePlan.Observe(planDuration, stage.Outcome(err))
 	applyStartedAt := time.Now()
 	applyErr := b.apply(ctx, reader, plan, dirty)
 	recoveryErr := b.recoverPublishedSchemas(ctx, reader, dirty)
 	applyErr = errors.CombineErrors(applyErr, recoveryErr)
-	reconcileApply.Observe(time.Since(applyStartedAt), stage.Outcome(applyErr))
-	return errors.CombineErrors(err, applyErr)
+	applyDuration := time.Since(applyStartedAt)
+	reconcileApply.Observe(applyDuration, stage.Outcome(applyErr))
+	err = errors.CombineErrors(err, applyErr)
+	prepareCount, releaseCount := 0, 0
+	if plan != nil {
+		prepareCount, releaseCount = len(plan.Prepares), len(plan.Releases)
+	}
+	fields := []mlog.Field{
+		mlog.String("phase", "qc.recovery_reconcile"),
+		mlog.Int("reconciledShards", len(dirty)),
+		mlog.Int("prepareCount", prepareCount),
+		mlog.Int("releaseCount", releaseCount),
+		mlog.Duration("snapshotDuration", snapshotDuration),
+		mlog.Duration("planDuration", planDuration),
+		mlog.Duration("applyDuration", applyDuration),
+		mlog.Duration("totalDuration", time.Since(snapshotStartedAt)),
+	}
+	if err != nil {
+		mlog.RatedWarn(ctx, 1, "[SN recovery] query view reconcile completed with errors", append(fields, mlog.Err(err))...)
+	} else if prepareCount+releaseCount > 0 {
+		mlog.RatedInfo(ctx, 1, "[SN recovery] query view reconcile completed", fields...)
+	} else {
+		mlog.Debug(ctx, "[SN recovery] query view reconcile completed", fields...)
+	}
+	return err
 }
 
 func (b *DefaultBalancer) apply(ctx context.Context, reader *planningContext, plan *BalancePlan, dirty []qviews.ShardID) error {
