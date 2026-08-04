@@ -94,6 +94,32 @@ func DelayUntil(nextRun time.Time) *ScheduleError {
 	return &ScheduleError{kind: scheduleErrorKindDelay, nextRun: nextRun}
 }
 
+type delayError struct {
+	cause error
+}
+
+func (e *delayError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *delayError) Unwrap() error {
+	return e.cause
+}
+
+func (e *delayError) Is(target error) bool {
+	return ErrDelay.Is(target)
+}
+
+// MarkDelay preserves err as the cause while asking the scheduler to retry the
+// task. Unlike cockroachdb/errors.Mark, it does not build reflection-based type
+// markers on this hot path.
+func MarkDelay(err error) error {
+	if err == nil || errors.Is(err, ErrDelay) {
+		return err
+	}
+	return &delayError{cause: err}
+}
+
 type nodeScheduler struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -378,7 +404,7 @@ func (s *nodeScheduler) runWorker() {
 			s.finish(entry)
 			continue
 		}
-		if errors.Is(err, ErrDelay) {
+		if err != nil && errors.Is(err, ErrDelay) {
 			var nextRun time.Time
 			var delay *ScheduleError
 			if errors.As(err, &delay) && !delay.nextRun.IsZero() {

@@ -298,6 +298,7 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	if err := bt.BlockUntilAllAck(ctx); err != nil {
 		return err
 	}
+	bt.ObserveAckWaitDone()
 	logger.Debug(ctx, "all vchannels are acked")
 
 	msg, result := bt.BroadcastResult()

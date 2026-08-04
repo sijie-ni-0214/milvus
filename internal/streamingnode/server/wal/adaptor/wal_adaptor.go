@@ -472,6 +472,11 @@ func buildInterceptor(builders []interceptors.InterceptorBuilder, param *interce
 	for _, b := range builders {
 		builtIterceptors = append(builtIterceptors, b.Build(param))
 	}
+	// The WAL adaptor and time-tick operator retain param for their whole
+	// lifetime. All recovery-dependent components have consumed the initial
+	// snapshot by this point, so release the build-only reference instead of
+	// retaining a second copy of the recovery metadata.
+	param.InitialRecoverSnapshot = nil
 	return interceptorBuildResult{
 		Interceptor: interceptors.NewChainedInterceptor(builtIterceptors...),
 		GracefulCloseFunc: func() {
