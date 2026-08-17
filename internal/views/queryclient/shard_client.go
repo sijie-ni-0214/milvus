@@ -730,6 +730,7 @@ func (s *shardViewQueryClient) executeShard(
 	retryOverload := overloadErr != nil
 	retry.pendingOverload = nil
 	for ; ; retry.attempt++ {
+		attemptStart := time.Now()
 		metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -773,9 +774,11 @@ func (s *shardViewQueryClient) executeShard(
 
 		// Phase 1: GetQueryPlan with consistency routing.
 		planReq := params.buildPlanReq(targetShardID)
+		planStart := time.Now()
 		planTimer := clientPlan.Begin()
 		response, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 		planTimer.End(err)
+		planDuration := time.Since(planStart)
 		if err != nil {
 			if isOverloadErr(err) {
 				retry.lastErr, overloadErr = err, err
@@ -821,6 +824,7 @@ func (s *shardViewQueryClient) executeShard(
 		workNodes := workNodesFromPlan(plan)
 
 		// Phase 2: Fan out to all work nodes concurrently.
+		fanoutStart := time.Now()
 		fanoutTimer := clientFanout.Begin()
 		if params.beforeDispatch != nil {
 			err = params.beforeDispatch(ctx, response, shardID)
@@ -867,6 +871,13 @@ func (s *shardViewQueryClient) executeShard(
 			return nil, err
 		}
 
+		mlog.Debug(ctx, "[load on search] shard query timing",
+			mlog.FieldVChannel(vchannel),
+			mlog.Int("attempt", retry.attempt+1),
+			mlog.Int("workNodeCount", len(workNodes)),
+			mlog.Duration("getQueryPlan", planDuration),
+			mlog.Duration("workNodeFanout", time.Since(fanoutStart)),
+			mlog.Duration("total", time.Since(attemptStart)))
 		retry.attempt++
 		return &ShardPlan{
 			ShardID:          shardID,

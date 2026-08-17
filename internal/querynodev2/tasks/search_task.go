@@ -70,6 +70,7 @@ type SearchTask struct {
 
 	tr           *timerecord.TimeRecorder
 	scheduleSpan trace.Span
+	queueTime    time.Duration
 }
 
 func NewSearchTask(ctx context.Context,
@@ -129,6 +130,7 @@ func (t *SearchTask) PreExecute() error {
 	// Update task wait time metric before execute
 	nodeID := strconv.FormatInt(t.GetNodeID(), 10)
 	inQueueDuration := t.tr.ElapseSpan()
+	t.queueTime = inQueueDuration
 	inQueueDurationMS := inQueueDuration.Seconds() * 1000
 
 	// Update in queue metric for prometheus.
@@ -184,6 +186,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	totalTimer := taskSearchTotal.Begin()
 	var covered time.Duration
 	wallStart := time.Now()
+	timing := searchPhaseTiming{queue: t.queueTime}
 	defer func() {
 		taskSearchOther.Observe(time.Since(wallStart)-covered, stage.Outcome(retErr))
 		totalTimer.End(retErr)
@@ -234,7 +237,8 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		}
 	}
 	prepareTimer.End(nil)
-	covered += time.Since(prepareStart)
+	timing.prepareRequest = time.Since(prepareStart)
+	covered += timing.prepareRequest
 	prepareFinished = true
 
 	var (
@@ -274,6 +278,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	if err != nil {
 		return err
 	}
+	timing.segmentSearch = time.Since(searchStart)
 
 	// In filter-only mode, extract filter statistics and return early.
 	// This supports two-stage search: stage-1 collects per-segment valid
@@ -360,6 +365,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	reduceStageStart := time.Now()
 	defer func() { covered += time.Since(reduceStageStart); reduceTimer.End(retErr) }()
 	// Mutates results in place; must run before Arrow export.
+	prepareExportStart := time.Now()
 	exportPrepareTimer := taskPrepareExport.Begin()
 	allSearchCount, err := segcore.PrepareSearchResultsForExport(
 		t.ctx,
@@ -374,6 +380,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		mlog.Warn(t.ctx, "failed to prepare search results for export", mlog.Err(err))
 		return err
 	}
+	timing.prepareExport = time.Since(prepareExportStart)
 
 	// Export per-segment results as Arrow DataFrames.
 	var l0InputPlan *chain.DataFrameInputPlan
@@ -386,6 +393,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	if err != nil {
 		return err
 	}
+	timing.arrowExport = time.Since(arrowExportStart)
 	defer func() {
 		for _, df := range segDFs {
 			if df != nil {
@@ -394,12 +402,14 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		}
 	}()
 
+	rerankStart := time.Now()
 	rerankTimer := taskL0Rerank.Begin()
 	err = t.applyL0Rerank(segDFs, preparedChains.l0, searchedSegments, searchReq)
 	rerankTimer.End(err)
 	if err != nil {
 		return err
 	}
+	timing.l0Rerank = time.Since(rerankStart)
 
 	groupByOpts := resolveGroupByOptions(segDFs, results)
 	layout, err := t.buildReduceLayout(groupByOpts, preparedChains.l1 != nil)
@@ -408,12 +418,13 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	}
 	if layout.PerRequestReduce {
 		for i, reduceRange := range layout.Ranges {
-			reduced, err := t.executeGoReduce(
+			reduced, err := t.executeGoReduceWithTiming(
 				segDFs,
 				reduceRange.ReduceTopK,
 				groupByOpts,
 				reduceRange.NQOffset,
 				reduceRange.NQCount,
+				&timing.reduce,
 			)
 			if err != nil {
 				return err
@@ -428,12 +439,13 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 				tr,
 				relatedDataSize,
 				allSearchCount,
+				&timing.reduce,
 			); err != nil {
 				return err
 			}
 		}
 	} else {
-		reduced, err := t.executeGoReduce(segDFs, t.topk, groupByOpts, 0, layout.NQ)
+		reduced, err := t.executeGoReduceWithTiming(segDFs, t.topk, groupByOpts, 0, layout.NQ, &timing.reduce)
 		if err != nil {
 			return err
 		}
@@ -458,7 +470,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 				if sliced != reduced && sliced.DF != nil {
 					defer sliced.DF.Release()
 				}
-				return t.materializeAndAssignResult(
+				return t.materializeAndAssignResultWithTiming(
 					i,
 					sliced,
 					results,
@@ -467,6 +479,7 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 					tr,
 					relatedDataSize,
 					allSearchCount,
+					&timing.reduce,
 				)
 			}(); err != nil {
 				return err
@@ -474,6 +487,24 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		}
 	}
 	t.attributeStorageCost(results, searchReq.FeatureBits())
+	timing.total = time.Since(wallStart)
+	mlog.Info(t.ctx, "[load on search] SQN search timing",
+		mlog.FieldCollectionID(req.GetReq().GetCollectionID()),
+		mlog.Int("segmentCount", len(searchedSegments)),
+		mlog.Int("outputFieldCount", len(req.GetReq().GetOutputFieldsId())),
+		mlog.Duration("queue", timing.queue),
+		mlog.Duration("prepareRequest", timing.prepareRequest),
+		mlog.Duration("segmentSearch", timing.segmentSearch),
+		mlog.Duration("prepareExport", timing.prepareExport),
+		mlog.Duration("arrowExport", timing.arrowExport),
+		mlog.Duration("l0Rerank", timing.l0Rerank),
+		mlog.Duration("heapReduce", timing.reduce.heapReduce),
+		mlog.Duration("marshalReduce", timing.reduce.marshalReduce),
+		mlog.Duration("sourceMapping", timing.reduce.sourceMapping),
+		mlog.Duration("fillOutputFields", timing.reduce.fillOutputFields),
+		mlog.Duration("decodeOutputFields", timing.reduce.decodeOutputFields),
+		mlog.Duration("encodeResult", timing.reduce.encodeResult),
+		mlog.Duration("total", timing.total))
 
 	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
 	// heap merge + Late Materialization + proto marshal), aligned with the
@@ -485,6 +516,17 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		metrics.BatchReduce).
 		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
 	return nil
+}
+
+type searchPhaseTiming struct {
+	queue          time.Duration
+	prepareRequest time.Duration
+	segmentSearch  time.Duration
+	prepareExport  time.Duration
+	arrowExport    time.Duration
+	l0Rerank       time.Duration
+	reduce         reducePhaseTiming
+	total          time.Duration
 }
 
 func emptySearchResultData(nq, topK int64) *schemapb.SearchResultData {
