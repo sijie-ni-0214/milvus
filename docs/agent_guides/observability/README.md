@@ -12,6 +12,7 @@ configuration.
 | [Search latency attribution](search-latency.md) | Diagnosing search latency in cold V3 reader initialization, prefetch, and batch loading. Covers stage boundaries, overlap, metric cardinality, and PromQL. |
 | [Cold Load latency attribution](cold-load-stages.md) | Breaking down latency across LoadInfo conversion, manifest FFI calls, Go LoadSegment, C++ Load, and MIDDLE pool queueing. Covers which completed attempts are counted and how stages nest. |
 | [QueryView and scheduler metrics](../../design-docs/cold-search-observability.md) | Query readiness, view lifecycle, sync/flush, and node scheduler metric boundaries. |
+| [Collection 级 Prometheus 指标审计](collection-level-metrics-audit.md) | 审查带有 `collection_id` 或 `collection_name` 的指标、基数风险、清理覆盖情况及降基数候选项。 |
 | [WAL Tracing](../streaming-system/wal/tracing.md) | Understanding or changing WAL trace span semantics across append, consume, transaction, broadcast, and replication paths. |
 
 ## Rules of Thumb
