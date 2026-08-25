@@ -10660,7 +10660,7 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
         &timing, milvus::monitor::SegmentLoadPhase::Prepare);
     auto snapshot = CapturePublishedState();
     auto num_rows = snapshot->load_info->GetNumOfRows();
-    LOG_INFO("[xxx] Loading segment {} with {} rows", id_, num_rows);
+    LOG_DEBUG("Loading segment {} with {} rows", id_, num_rows);
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Load()");
     auto [mutable_copy, fields] =
@@ -10678,8 +10678,7 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
 
-    LOG_INFO(
-        "[xxx] Successfully loaded segment {} with {} rows", id_, num_rows);
+    LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
 }
 
 void
