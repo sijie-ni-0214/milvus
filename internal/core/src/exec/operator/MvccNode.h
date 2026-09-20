@@ -97,20 +97,6 @@ class PhyMvccNode : public Operator {
                 auto* op_context = query_context->get_op_context();
                 milvus::tracer::ScopedOpContextTraceID op_trace(op_context,
                                                                 trace_id);
-                const auto start_time = std::chrono::steady_clock::now();
-                const auto queue_duration_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        start_time - submit_time)
-                        .count();
-                LOG_INFO(
-                    "[sss][www] milvus prefetch task start, traceID: {}, pool: "
-                    "{}, task: {}, segment: {}, field: {}, queueDurationUs: {}",
-                    trace_id,
-                    "MILVUS_PREFETCH",
-                    "mvcc",
-                    self->segment_->get_segment_id(),
-                    TimestampFieldID.get(),
-                    queue_duration_us);
                 milvus::monitor::ObserveQueryStage(
                     milvus::monitor::QueryStage::MvccPrefetchQueue,
                     started - submit_time);
