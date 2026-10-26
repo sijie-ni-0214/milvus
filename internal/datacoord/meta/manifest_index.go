@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"sync"
 
 	"golang.org/x/sync/semaphore"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	recoveryutil "github.com/milvus-io/milvus/internal/util/recovery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -168,15 +170,24 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
 
-// submitManifestIndexRead shares the read budget with runtime reads. Completion
+// SubmitManifestIndexRead shares the read budget with runtime reads. Completion
 // releases admission on the executor, so a submitting coordinator never needs
 // another goroutine to consume completions just to unblock admission.
 func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func([]packed.ManifestIndexInfo, error)) error {
+	return m.admitManifestIndexRead(ctx, complete, func(complete func([]packed.ManifestIndexInfo, error)) error {
+		return packed.SubmitManifestIndexInfos(ctx, io, manifestPath, config, complete)
+	})
+}
+
+// admitManifestIndexRead holds one unit of the shared read budget from
+// admission until the read that submit starts completes, or until submit
+// rejects it.
+func (m *Meta) admitManifestIndexRead(ctx context.Context, complete func([]packed.ManifestIndexInfo, error), submit func(func([]packed.ManifestIndexInfo, error)) error) error {
 	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })
 	if err := m.manifestReadSlots.Acquire(ctx, 1); err != nil {
 		return err
 	}
-	err := packed.SubmitManifestIndexInfos(ctx, io, manifestPath, config, func(entries []packed.ManifestIndexInfo, err error) {
+	err := submit(func(entries []packed.ManifestIndexInfo, err error) {
 		defer m.manifestReadSlots.Release(1)
 		complete(entries, err)
 	})
@@ -186,14 +197,14 @@ func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestI
 	return err
 }
 
-// validateManifestIndexPublishable is the writer-side twin of
+// ValidateManifestIndexPublishable is the writer-side twin of
 // manifestIndexFilePathInfo: an entry the fail-closed readers (GC's
 // retraction resolve, the startup reload) would refuse can neither be served
 // nor retired, so no writer may commit one. It applies the exact reader
 // predicate rather than restating the field checks, so writer and readers
 // cannot drift apart.
 func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.ManifestIndexInfo) error {
-	if _, ok := packed.ManifestIndexFilePathInfo(segmentID, manifestIndex); !ok {
+	if !packed.ManifestIndexUsable(manifestIndex) {
 		return merr.WrapErrServiceInternalMsg(
 			"refusing to publish unusable index entry for segment %d: indexID %d buildID %d indexName %q",
 			segmentID, manifestIndex.IndexID, manifestIndex.BuildID, manifestIndex.IndexName)
@@ -201,7 +212,40 @@ func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.Mani
 	return nil
 }
 
-// reloadSegmentIndexesFromManifests rebuilds completed index records from
+// BackgroundManifestIndexRecovery runs ReloadSegmentIndexesFromManifests in the
+// background during startup.
+type BackgroundManifestIndexRecovery struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+// StartManifestIndexRecovery starts recovering m's segment indexes from
+// segment manifests. The caller must call wait before it uses the indexes, or
+// abort when it gives up on m.
+func StartManifestIndexRecovery(ctx context.Context, m *Meta) *BackgroundManifestIndexRecovery {
+	ctx, cancel := context.WithCancel(ctx)
+	r := &BackgroundManifestIndexRecovery{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		r.err = m.ReloadSegmentIndexesFromManifests(ctx)
+	}()
+	return r
+}
+
+// wait returns the error of the recovery once it has finished.
+func (r *BackgroundManifestIndexRecovery) Wait() error {
+	<-r.done
+	return r.err
+}
+
+// abort cancels the recovery if it is still running and waits for it to stop.
+func (r *BackgroundManifestIndexRecovery) Abort() {
+	r.cancel()
+	<-r.done
+}
+
+// ReloadSegmentIndexesFromManifests rebuilds completed index records from
 // retained StorageV3 manifests marked manifest_has_index. Dropped compaction
 // parents still need their indexes for query fallback and orphan-GC protection.
 // Recovery is independent of the current write-mode switch: records published
@@ -220,11 +264,7 @@ func ValidateManifestIndexPublishable(segmentID int64, manifestIndex packed.Mani
 // Failing to start is recoverable; that is not.
 func (m *Meta) ReloadSegmentIndexesFromManifests(ctx context.Context) error {
 	record := timerecord.NewTimeRecorder("indexMeta-reloadFromManifests")
-	segments := m.SelectSegments(ctx, SegmentFilterFunc(func(segment *SegmentInfo) bool {
-		return (IsSegmentHealthy(segment) || segment.GetState() == commonpb.SegmentState_Dropped) &&
-			segment.GetStorageVersion() >= storage.StorageV3 &&
-			segment.GetManifestHasIndex() && segment.GetLevel() != datapb.SegmentLevel_L0
-	}))
+	segments := m.SelectSegments(ctx, SegmentFilterFunc(manifestIndexRecoveryCandidate))
 	for _, segment := range segments {
 		if segment.GetManifestPath() == "" {
 			return merr.Wrapf(merr.ErrDataIntegrity,
@@ -242,9 +282,10 @@ func (m *Meta) ReloadSegmentIndexesFromManifests(ctx context.Context) error {
 		rootPath = m.ChunkManager.RootPath()
 	}
 	concurrency := min(len(segments), SegmentIndexManifestReadConcurrency())
-	reader := m.newManifestIndexReader(ctx, segments, concurrency, storageConfig)
-	defer reader.Close()
-	installed := 0
+	recovery := m.IndexCatalog.NewManifestIndexRecovery()
+	// Per-record installs published their aggregates immediately; publish them
+	// on every return too, including when a later manifest fails startup.
+	defer recovery.Finish()
 	var emptyMarkers []UpdateOperator
 	flushMarkers := func(markers []UpdateOperator) error {
 		if len(markers) == 0 {
@@ -252,53 +293,190 @@ func (m *Meta) ReloadSegmentIndexesFromManifests(ctx context.Context) error {
 		}
 		return m.UpdateSegmentsInfo(ctx, markers...)
 	}
-	for {
-		result, err := reader.next()
-		if err != nil {
-			return merr.Wrap(err, "recover segment indexes from manifests")
+	addMarker := func(marker UpdateOperator) error {
+		emptyMarkers = append(emptyMarkers, marker)
+		if len(emptyMarkers) == concurrency {
+			if err := flushMarkers(emptyMarkers); err != nil {
+				return merr.Wrap(err, "persist empty manifest index markers")
+			}
+			emptyMarkers = nil
 		}
-		if result == nil {
-			break
-		}
-		indexes, removed, err := m.recoverManifestIndexes(ctx, result.request.segment, result.entries, result.err, rootPath)
+		return nil
+	}
+	apply := func(result *manifestIndexReadResult, recovery SegmentIndexRecovery, addMarker func(UpdateOperator) error) error {
+		indexes, removed, err := m.recoverManifestIndexes(ctx, result)
 		if err != nil {
 			return merr.Wrap(err, "recover segment indexes from manifests")
 		}
 		if len(indexes) == 0 && !removed {
-			emptyMarkers = append(emptyMarkers, ClearEmptyManifestIndexMarker(result.request.segment.GetID(), result.request.segment.GetManifestPath()))
-			if len(emptyMarkers) == reader.limit {
-				if err := flushMarkers(emptyMarkers); err != nil {
-					return merr.Wrap(err, "persist empty manifest index markers")
-				}
-				emptyMarkers = nil
+			if err := addMarker(ClearEmptyManifestIndexMarker(result.request.segment.GetID(), result.request.segment.GetManifestPath())); err != nil {
+				return err
 			}
 		}
 		for _, segIdx := range indexes {
-			if m.IndexCatalog.HasBuildInfo(segIdx.BuildID) {
-				continue
-			}
-			m.IndexCatalog.UpdateSegmentIndex(segIdx)
-			installed++
+			recovery.Install(segIdx)
+		}
+		return nil
+	}
+	remaining, prefetched, markers, err := m.applyPrefetchedManifestReads(ctx, segments, rootPath, recovery, apply)
+	if err != nil {
+		return err
+	}
+	for _, marker := range markers {
+		if err := addMarker(marker); err != nil {
+			return err
 		}
 	}
-	if installed > 0 {
-		// Off the startup path, which must not wait for reloadFromKV's publication.
-		go m.IndexCatalog.PublishStoredIndexSizes()
+	if len(remaining) > 0 {
+		reader := m.newManifestIndexReader(ctx, remaining, min(len(remaining), concurrency), storageConfig, rootPath)
+		defer reader.Close()
+		for {
+			result, err := reader.next()
+			if err != nil {
+				return merr.Wrap(err, "recover segment indexes from manifests")
+			}
+			if result == nil {
+				break
+			}
+			if err := apply(result, recovery, addMarker); err != nil {
+				return err
+			}
+		}
 	}
 	if err := flushMarkers(emptyMarkers); err != nil {
 		return merr.Wrap(err, "persist empty manifest index markers")
 	}
+	recovery.Finish()
 
 	mlog.Info(ctx, "recovered segment indexes from manifests",
-		mlog.Int("manifestsRead", len(segments)), mlog.Int("recoveredIndexes", installed),
-		mlog.Duration("duration", record.ElapseSpan()))
+		mlog.Int("manifestsRead", len(segments)), mlog.Int("prefetchedManifests", prefetched),
+		mlog.Int("recoveredIndexes", recovery.Installed()), mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 
-// recoverManifestIndexes validates a completed read. Missing dropped manifests
-// retain their catalog row for GC; any other unreadable manifest fails startup.
-func (m *Meta) recoverManifestIndexes(ctx context.Context, segment *SegmentInfo, entries []packed.ManifestIndexInfo, err error, rootPath string) ([]*model.SegmentIndex, bool, error) {
+// manifestIndexRecoveryCandidate reports whether startup recovers the
+// segment's indexes from its manifest.
+func manifestIndexRecoveryCandidate(segment *SegmentInfo) bool {
+	return (IsSegmentHealthy(segment) || segment.GetState() == commonpb.SegmentState_Dropped) &&
+		segment.GetStorageVersion() >= storage.StorageV3 &&
+		segment.GetManifestHasIndex() && segment.GetLevel() != datapb.SegmentLevel_L0
+}
+
+// applyPrefetchedManifestReads applies, through apply, the prefetched read of
+// every segment whose installed manifest path is the one read, and returns the
+// segments it did not apply, how many it applied, and the empty-manifest
+// markers to persist. A read that failed is not applied: the regular read
+// retries it and interprets the failure. Workers apply the reads of disjoint
+// segments, as one segment's indexes share its index map, each into a
+// recovery of its own that recovery then merges.
+func (m *Meta) applyPrefetchedManifestReads(ctx context.Context, segments []*SegmentInfo, rootPath string, recovery SegmentIndexRecovery,
+	apply func(*manifestIndexReadResult, SegmentIndexRecovery, func(UpdateOperator) error) error,
+) ([]*SegmentInfo, int, []UpdateOperator, error) {
+	prefetch := m.takeManifestReadPrefetch()
+	if prefetch == nil || prefetch.rootPath != rootPath {
+		return segments, 0, nil, nil
+	}
+	pending := make(map[int64]*SegmentInfo, len(segments))
+	for _, segment := range segments {
+		pending[segment.GetID()] = segment
+	}
+	type worker struct {
+		results  chan manifestIndexReadResult
+		recovery SegmentIndexRecovery
+		markers  []UpdateOperator
+		err      error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := make([]*worker, recoveryutil.Workers())
+	var wg sync.WaitGroup
+	for i := range workers {
+		w := &worker{results: make(chan manifestIndexReadResult, SegmentIndexManifestReadConcurrency()), recovery: m.IndexCatalog.NewManifestIndexRecovery()}
+		workers[i] = w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			addMarker := func(marker UpdateOperator) error {
+				w.markers = append(w.markers, marker)
+				return nil
+			}
+			for result := range w.results {
+				if w.err != nil {
+					continue
+				}
+				if w.err = apply(&result, w.recovery, addMarker); w.err != nil {
+					cancel()
+				}
+			}
+		}()
+	}
+	applied := 0
+	var err error
+dispatch:
+	for {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+			break dispatch
+		case result, ok := <-prefetch.results:
+			if !ok {
+				break dispatch
+			}
+			segment, found := pending[result.request.segment.GetID()]
+			if !found || result.err != nil || segment.GetManifestPath() != result.request.segment.GetManifestPath() {
+				continue
+			}
+			delete(pending, segment.GetID())
+			result.request.segment = segment
+			workers[recoveryutil.ShardOf(segment.GetID(), len(workers))].results <- result
+			applied++
+		}
+	}
+	for _, w := range workers {
+		close(w.results)
+	}
+	wg.Wait()
+	var markers []UpdateOperator
+	for _, w := range workers {
+		recovery.Merge(w.recovery)
+		markers = append(markers, w.markers...)
+		if w.err != nil {
+			err = w.err
+		}
+	}
 	if err != nil {
+		return nil, applied, nil, err
+	}
+	remaining := make([]*SegmentInfo, 0, len(pending))
+	for _, segment := range segments {
+		if _, ok := pending[segment.GetID()]; ok {
+			remaining = append(remaining, segment)
+		}
+	}
+	return remaining, applied, markers, nil
+}
+
+// takeManifestReadPrefetch returns the manifest reads prefetched for this
+// meta, at most once.
+func (m *Meta) takeManifestReadPrefetch() *ManifestReadPrefetch {
+	future := m.manifestReadPrefetch
+	m.manifestReadPrefetch = nil
+	if future == nil {
+		return nil
+	}
+	prefetch, err := future.Await()
+	if err != nil {
+		return nil
+	}
+	return prefetch
+}
+
+// recoverManifestIndexes interprets a completed read; the reader has already
+// validated and projected a decoded manifest. Missing dropped manifests retain
+// their catalog row for GC; any other unreadable manifest fails startup.
+func (m *Meta) recoverManifestIndexes(ctx context.Context, result *manifestIndexReadResult) ([]*model.SegmentIndex, bool, error) {
+	segment := result.request.segment
+	if err := result.err; err != nil {
 		if segment.GetState() == commonpb.SegmentState_Dropped && m.ChunkManager != nil {
 			manifestFile, pathErr := packed.ManifestFilePath(segment.GetManifestPath())
 			if pathErr != nil {
@@ -314,15 +492,22 @@ func (m *Meta) recoverManifestIndexes(ctx context.Context, segment *SegmentInfo,
 		}
 		return nil, false, retry.Unrecoverable(merr.Wrapf(err, "recover segment %d indexes from manifest %s", segment.GetID(), segment.GetManifestPath()))
 	}
+	return result.indexes, false, result.invalid
+}
+
+// projectManifestIndexes validates a decoded manifest and projects its
+// entries into the records startup installs. It runs on the read executor.
+func projectManifestIndexes(rootPath string, segment *SegmentInfo, entries []packed.ManifestIndexInfo) ([]*model.SegmentIndex, error) {
 	indexes := make([]*model.SegmentIndex, 0, len(entries))
 	for _, entry := range entries {
-		if _, ok := ManifestIndexFilePathInfoForSegment(rootPath, segment.SegmentInfo, entry); !ok {
-			return nil, false, merr.Wrapf(merr.ErrDataIntegrity,
+		if !packed.ManifestIndexUsableForSegment(rootPath, segment.GetManifestPath(),
+			segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry) {
+			return nil, merr.Wrapf(merr.ErrDataIntegrity,
 				"segment %d manifest holds an unusable index entry: indexID %d buildID %d", segment.GetID(), entry.IndexID, entry.BuildID)
 		}
 		indexes = append(indexes, segmentIndexFromManifest(segment, entry))
 	}
-	return indexes, false, nil
+	return indexes, nil
 }
 
 // segmentIndexFromManifest projects a manifest index entry back into the

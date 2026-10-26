@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/recovery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -199,6 +200,7 @@ type MetaStore interface {
 
 	// Loading
 	LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error
+	LoadFromRecovery(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, reads *RecoveryRead) error
 }
 
 type metaStore struct {
@@ -683,14 +685,20 @@ type allSegmentRecoveryCatalog interface {
 	ListAllSegments(context.Context) ([]*datapb.SegmentInfo, error)
 }
 
-func (s *metaStore) listRecoverySegments(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) ([][]*datapb.SegmentInfo, error) {
+func listRecoverySegments(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) ([][]*datapb.SegmentInfo, error) {
 	if len(collectionIDs) == 0 {
 		return nil, nil
 	}
-	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	defer pool.Release()
-	if catalog, ok := s.catalog.(allSegmentRecoveryCatalog); ok {
-		segments, err := catalog.ListAllSegments(ctx)
+	if catalog, ok := catalog.(allSegmentRecoveryCatalog); ok {
+		var segments []*datapb.SegmentInfo
+		var err error
+		if ranged, ok := catalog.(interface {
+			ListAllSegmentsForRecovery(context.Context, []int64) ([]*datapb.SegmentInfo, error)
+		}); ok {
+			segments, err = ranged.ListAllSegmentsForRecovery(ctx, collectionIDs)
+		} else {
+			segments, err = catalog.ListAllSegments(ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -701,123 +709,126 @@ func (s *metaStore) listRecoverySegments(ctx context.Context, collectionIDs []in
 				filtered = append(filtered, segment)
 			}
 		}
-		const recoveryBatchSize = 1024
-		batches := slices.Collect(slices.Chunk(filtered, recoveryBatchSize))
-		futures := make([]*conc.Future[any], 0, len(batches))
-		for _, batch := range batches {
-			futures = append(futures, pool.Submit(func() (any, error) {
-				return nil, s.normalizeRecoveryBatch(batch, normalize)
-			}))
-		}
-		if err := conc.AwaitAll(futures...); err != nil {
-			return nil, err
-		}
-		return batches, nil
+		return [][]*datapb.SegmentInfo{filtered}, nil
 	}
+	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
+	defer pool.Release()
 	collectionSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
 	futures := make([]*conc.Future[any], 0, len(collectionIDs))
 	for i, collID := range collectionIDs {
 		i := i
 		collID := collID
 		futures = append(futures, pool.Submit(func() (any, error) {
-			segments, err := s.catalog.ListSegments(ctx, collID)
+			segments, err := catalog.ListSegments(ctx, collID)
 			if err != nil {
 				return nil, err
 			}
 			collectionSegments[i] = segments
-			return nil, s.normalizeRecoveryBatch(segments, normalize)
+			return nil, nil
 		}))
 	}
-	if err := conc.AwaitAll(futures...); err != nil {
+	if err := conc.BlockOnAll(futures...); err != nil {
 		return nil, err
 	}
 	return collectionSegments, nil
 }
 
-// normalizeRecoveryBatch updates freshly decoded protos before publication.
-func (s *metaStore) normalizeRecoveryBatch(segments []*datapb.SegmentInfo, normalize SegmentNormalizer) error {
-	var collectionID int64
-	var collection *CollectionInfo
-	var vchannels []string
-	var prunable map[int64]struct{}
-	prunableLoaded := false
-	for i, segment := range segments {
-		if normalize != nil {
-			var err error
-			segment, err = normalize(segment)
-			if err != nil {
-				return err
-			}
-			segments[i] = segment
-		}
-		if i == 0 || collectionID != segment.GetCollectionID() {
-			collectionID = segment.GetCollectionID()
-			collection, _ = s.GetCollection(collectionID)
-			vchannels = vchannelsOf(collection)
-			prunable, prunableLoaded = nil, false
-		}
-		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
-			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, collection), true
-		}
-		normalizeWith(segment, vchannels, prunable, false)
-	}
-	return nil
-}
-
 // LoadFromCatalog loads segments and channel checkpoints. A non-nil normalize
 // runs on every segment first; if it fails, no segment is installed.
 func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error {
-	record := timerecord.NewTimeRecorder("metaStore")
+	return s.LoadFromRecovery(ctx, collectionIDs, normalize, nil)
+}
 
-	// Recovery retries (newMeta is wrapped in retry.Do) reuse this store,
-	// because it is injected rather than rebuilt per attempt. Loading is
-	// otherwise purely additive, so a failed attempt would leave its segments
-	// behind -- and if the catalog's collection set shrank in between, those
-	// orphans stay resolvable to QueryCoord forever. Start from empty so each
-	// attempt reflects exactly what the catalog holds now.
+// LoadFromRecovery consumes an optional read-ahead snapshot. Neither normalized
+// records nor checkpoints become visible until every read and validation has
+// succeeded. A retry starts with an empty table and reads afresh.
+func (s *metaStore) LoadFromRecovery(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, reads *RecoveryRead) error {
+	record := timerecord.NewTimeRecorder("metaStore")
 	s.segments.Store(newSegmentTable())
 	s.mu.Lock()
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
-
-	collectionSegments, err := s.listRecoverySegments(ctx, collectionIDs, normalize)
+	if reads == nil {
+		reads = StartRecoveryRead(ctx, s.catalog, collectionIDs)
+	}
+	defer reads.Close()
+	groups, err := reads.Segments.Await()
 	if err != nil {
 		return err
 	}
-
-	channelCPs, err := s.catalog.ListChannelCheckpoint(ctx)
+	// The collection view at installation is authoritative even for a prefetched scan.
+	allowed := typeutil.NewSet(collectionIDs...)
+	count := 0
+	for _, group := range groups {
+		count += len(group)
+	}
+	records := make([]*datapb.SegmentInfo, 0, count)
+	for _, group := range groups {
+		for _, segment := range group {
+			if allowed.Contain(segment.GetCollectionID()) {
+				records = append(records, segment)
+			}
+		}
+	}
+	workers := recovery.Workers()
+	aggregates := make([]*segmentRecoveryMetricAggregates, workers)
+	for worker := range aggregates {
+		aggregates[worker] = newSegmentRecoveryMetricAggregates()
+	}
+	rebuilt := recovery.NewProgress(workers, 100000)
+	rebuildStart := time.Now()
+	err = recovery.ForEachInShards(len(records), workers, func(i int) int64 { return records[i].GetID() }, func(worker, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if normalize != nil {
+			normalized, err := normalize(records[i])
+			if err != nil {
+				return err
+			}
+			records[i] = normalized
+		}
+		segment := records[i]
+		collection, _ := s.GetCollection(segment.GetCollectionID())
+		var prunable map[int64]struct{}
+		if len(segment.GetStats().GetNullCounts()) > 0 {
+			prunable = s.prunableFieldsOf(segment.GetCollectionID(), collection)
+		}
+		normalizeWith(segment, vchannelsOf(collection), prunable, false)
+		aggregates[worker].Add(segment)
+		if completed, report := rebuilt.Add(worker); report && completed < len(records) {
+			mlog.Info(ctx, "segment recovery normalization progress", mlog.Int("completedSegments", completed), mlog.Int("totalSegments", len(records)), mlog.Duration("duration", time.Since(rebuildStart)))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	checkpoints, err := reads.Checkpoints.Await()
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	aggregates := newSegmentRecoveryMetricAggregates()
-	for _, segments := range collectionSegments {
-		for _, segment := range segments {
-			aggregates.Add(segment)
-		}
-		s.segments.Load().apply(segments, nil, nil, false)
+	table := newRecoveredSegmentTable(records)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	aggregates.PublishSegmentCounts()
-	aggregates.ReplayFileHistogramsAsync()
-
 	s.mu.Lock()
-	for vChannel, pos := range channelCPs {
-		pos.ChannelName = vChannel
-		s.checkpoints[vChannel] = pos
+	for channel, position := range checkpoints {
+		position.ChannelName = channel
+		s.checkpoints[channel] = position
 	}
+	s.segments.Store(table)
 	s.mu.Unlock()
-
+	for _, other := range aggregates[1:] {
+		aggregates[0].merge(other)
+	}
+	aggregates[0].PublishSegmentCounts()
+	aggregates[0].ReplayFileHistogramsAsync()
 	s.emitCheckpointMetrics()
-
-	numSegments := s.segments.Load().len()
-
-	mlog.Info(ctx, "metaStore LoadFromCatalog done",
-		mlog.Int("numSegments", numSegments),
-		mlog.Int("numCheckpoints", len(channelCPs)),
-		mlog.Duration("duration", record.ElapseSpan()))
+	mlog.Info(ctx, "metaStore LoadFromCatalog done", mlog.Int("numSegments", table.len()), mlog.Int("numCheckpoints", len(checkpoints)), mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 
