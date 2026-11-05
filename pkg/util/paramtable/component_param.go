@@ -4328,7 +4328,7 @@ If this parameter is set false, Milvus simply searches the growing segments with
 	p.AutoReleaseConcurrency = ParamItem{
 		Key:          "queryCoord.autoRelease.releaseConcurrency",
 		Version:      "3.0.0",
-		DefaultValue: "16",
+		DefaultValue: "64",
 		PanicIfEmpty: true,
 		Doc:          "maximum concurrent automatic collection releases",
 		Export:       true,
