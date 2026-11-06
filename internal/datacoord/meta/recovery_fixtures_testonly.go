@@ -22,15 +22,21 @@ package meta
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 )
 
-var ManifestIndexParamsForTest = manifestIndexParams
-var SegmentIndexFromManifestForTest = segmentIndexFromManifest
-var ManifestIndexUsableForTest = manifestIndexUsable
-var ManifestIndexUsableForSegmentForTest = manifestIndexUsableForSegment
-var ManifestIndexFilePathInfoForTest = manifestIndexFilePathInfo
-var ProjectManifestIndexesForTest = projectManifestIndexes
+var (
+	ManifestIndexParamsForTest       = manifestIndexParams
+	SegmentIndexFromManifestForTest  = segmentIndexFromManifest
+	ManifestIndexUsableForTest       = packed.ManifestIndexUsable
+	ManifestIndexFilePathInfoForTest = packed.ManifestIndexFilePathInfo
+	ProjectManifestIndexesForTest    = projectManifestIndexes
+)
+
+func ManifestIndexUsableForSegmentForTest(rootPath string, segment *datapb.SegmentInfo, entry packed.ManifestIndexInfo) bool {
+	return packed.ManifestIndexUsableForSegment(rootPath, segment.GetManifestPath(), segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), entry)
+}
 
 type ManifestReadResultForTest struct {
 	Segment *SegmentInfo
