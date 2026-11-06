@@ -57,6 +57,8 @@ FetchContent_Declare(
         milvus-storage
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${milvus-storage_VERSION}
+        PATCH_COMMAND   ${CMAKE_COMMAND} -P
+                        ${CMAKE_CURRENT_SOURCE_DIR}/apply-manifest-index-path-compat.cmake
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-storage-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-storage-build
         SOURCE_SUBDIR   cpp
