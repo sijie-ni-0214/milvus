@@ -27,7 +27,6 @@ import (
 )
 
 var (
-	ManifestIndexParamsForTest       = manifestIndexParams
 	SegmentIndexFromManifestForTest  = segmentIndexFromManifest
 	ManifestIndexUsableForTest       = packed.ManifestIndexUsable
 	ManifestIndexFilePathInfoForTest = packed.ManifestIndexFilePathInfo
