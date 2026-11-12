@@ -147,3 +147,14 @@ func (s *prefetchedQueryOnViewStream) Recv() (*viewpb.QueryOnViewStreamRequest, 
 	}
 	return s.ViewQueryService_QueryOnViewStreamServer.Recv()
 }
+
+func (s *PChannelViewQueryServer) PrewarmOnView(ctx context.Context, req *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error) {
+	if req == nil || req.GetShardId() == nil {
+		return viewquery.NewServer(nil, s.scheduler).PrewarmOnView(ctx, req)
+	}
+	provider, err := s.taskProviderForVChannel(ctx, req.GetShardId().GetVchannel())
+	if err != nil {
+		return nil, err
+	}
+	return viewquery.NewServer(provider, s.scheduler).PrewarmOnView(ctx, req)
+}
