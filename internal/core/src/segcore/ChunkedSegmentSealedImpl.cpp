@@ -10629,7 +10629,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         // Create local copies to capture in lambda (C++17 compatible)
         const auto field_data = load_field_data_info;
         const auto captured_field_id = field_id;
-        LOG_INFO("[xxx] segment {} submit pool size {}", id_, pool.numThreads());
+        LOG_INFO(
+            "[xxx] segment {} submit pool size {}", id_, pool.numThreads());
         auto future =
             folly::via(&pool,
                        [this,
