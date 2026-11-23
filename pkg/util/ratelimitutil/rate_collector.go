@@ -315,13 +315,12 @@ func (r *RateCollector) rate(label string, duration time.Duration, now time.Time
 
 // update would update position and clear old values.
 func (r *RateCollector) update(now time.Time) {
-	granularity := int64(r.granularity)
-	steps := int64(now.Sub(r.last)) / granularity
+	steps := now.Sub(r.last) / r.granularity
 	if steps <= 0 {
 		return
 	}
 
-	bucketCount := int64(r.window) / granularity
+	bucketCount := r.window / r.granularity
 	if steps >= bucketCount {
 		for _, buckets := range r.values {
 			clear(buckets)
@@ -338,7 +337,7 @@ func (r *RateCollector) update(now time.Time) {
 			}
 		}
 	}
-	r.last = r.last.Add(time.Duration(steps * granularity))
+	r.last = r.last.Add(steps * r.granularity)
 }
 
 // nolint

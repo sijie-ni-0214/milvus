@@ -2205,14 +2205,20 @@ func (m *IndexMeta) AllDenseWithDiskIndex(collectionID int64, schema *schemapb.C
 	// allDisk[fieldID] is set for every field with a live index, and true
 	// while all of that field's live indexes are disk indexes.
 	mgr := vecindexmgr.GetVecIndexMgrInstance()
-	allDisk := make(map[int64]bool)
-	for _, idx := range m.GetIndexesForCollection(collectionID, "") {
+	m.fieldIndexLock.RLock()
+	indexes := m.Indexes[collectionID]
+	allDisk := make(map[int64]bool, len(indexes))
+	for _, idx := range indexes {
+		if idx.IsDeleted {
+			continue
+		}
 		disk := mgr.IsDiskVecIndex(meta.GetIndexType(idx.IndexParams))
 		if prev, ok := allDisk[idx.FieldID]; ok {
 			disk = disk && prev
 		}
 		allDisk[idx.FieldID] = disk
 	}
+	m.fieldIndexLock.RUnlock()
 	for _, field := range typeutil.GetVectorFieldSchemas(schema) {
 		if typeutil.IsSparseFloatVectorType(field.GetDataType()) {
 			continue
