@@ -69,6 +69,7 @@ type collectionUsageManager struct {
 
 	// Pressure is retained between the low and high watermarks, per pool.
 	memoryPressure map[string]bool
+	pressureSample map[string]bool
 
 	releaseQueue []releaseCandidate
 	// Entries cover queued and running releases. Removing a load invalidates
@@ -200,10 +201,19 @@ func (m *collectionUsageManager) close() {
 func (m *collectionUsageManager) resetUsageLocked() {
 	clear(m.lastActiveUnixNanos)
 	clear(m.memoryPressure)
+	m.pressureSample = nil
 	for _, candidate := range m.releaseQueue {
 		m.removeReleaseLocked(candidate)
 	}
 	m.releaseQueue = nil
+}
+
+func (m *collectionUsageManager) touch(collectionID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, tracked := m.lastActiveUnixNanos[collectionID]; m.enabled && tracked {
+		m.lastActiveUnixNanos[collectionID] = time.Now().UnixNano()
+	}
 }
 
 func (m *collectionUsageManager) handleLoadConfigChange(collectionID int64, released bool) {
@@ -252,7 +262,7 @@ func (m *collectionUsageManager) scan(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !cfg.AutoLoad || !m.collectionReady(collectionID) {
+		if !m.collectionReady(collectionID) {
 			continue
 		}
 		candidate, tti, ok := m.releaseCandidate(ctx, cfg, feedback)
@@ -291,6 +301,9 @@ func (m *collectionUsageManager) pressuredPools(ctx context.Context) map[string]
 	high := params.AutoReleaseLRUHighWatermark.GetAsFloat() / 100
 	low := params.AutoReleaseLRULowWatermark.GetAsFloat() / 100
 	if low >= high {
+		m.mu.Lock()
+		m.pressureSample = nil
+		m.mu.Unlock()
 		mlog.RatedWarn(ctx, 1.0, "collection LRU low watermark must be below high, skip LRU selection", mlog.Float64("low", low), mlog.Float64("high", high))
 		return nil
 	}
@@ -317,7 +330,18 @@ func (m *collectionUsageManager) pressuredPools(ctx context.Context) map[string]
 			mlog.Info(ctx, "collection LRU memory pressure changed", mlog.String("resourceGroup", pool), mlog.Float64("memoryRatio", ratio), mlog.Bool("pressure", pressure[pool]))
 		}
 	}
+	m.pressureSample = pressure
 	return pressure
+}
+
+func latestReportedActivity(cfg *loadmgr.LoadConfig, feedback *viewfeedback.PlanningSnapshot) int64 {
+	var lastReported int64
+	for _, replica := range cfg.Replicas {
+		if sample, _ := feedback.GetReplicaFeedback(replica.ReplicaID, replica.ResourceGroup); sample != nil {
+			lastReported = max(lastReported, sample.LastAccessUnixNanos)
+		}
+	}
+	return lastReported
 }
 
 func (m *collectionUsageManager) releaseCandidate(ctx context.Context, cfg *loadmgr.LoadConfig, feedback *viewfeedback.PlanningSnapshot) (releaseCandidate, time.Duration, bool) {
@@ -334,12 +358,7 @@ func (m *collectionUsageManager) releaseCandidate(ctx context.Context, cfg *load
 			mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return releaseCandidate{}, 0, false
 	}
-	var lastReported int64
-	for _, replica := range cfg.Replicas {
-		if sample, _ := feedback.GetReplicaFeedback(replica.ReplicaID, replica.ResourceGroup); sample != nil {
-			lastReported = max(lastReported, sample.LastAccessUnixNanos)
-		}
-	}
+	lastReported := latestReportedActivity(cfg, feedback)
 	m.mu.Lock()
 	lastActiveUnixNanos, initialized := m.lastActiveUnixNanos[collectionID]
 	if lastReported > lastActiveUnixNanos {
@@ -380,8 +399,8 @@ func (m *collectionUsageManager) collectionReady(collectionID int64) bool {
 	return loadstatus.Get(runtime.loadConfigStore, runtime.shardViewRegistry, collectionID, coll.VChannelNames).Ready()
 }
 
-// Both TTI and memory-pressure decisions use the scan snapshot. Once queued,
-// a release proceeds even after later queries, TTI changes or lower memory usage.
+// Queue decisions use the scan snapshot. Each worker rechecks activity and
+// current policy before starting the release.
 func (m *collectionUsageManager) queueReleases(ctx context.Context, candidates []releaseCandidate) {
 	lruLimit := paramtable.Get().QueryCoordCfg.AutoReleaseLRUMaxEvictions.GetAsInt()
 	m.mu.Lock()
@@ -429,15 +448,43 @@ func (m *collectionUsageManager) dispatchReleasesLocked(ctx context.Context) {
 
 func (m *collectionUsageManager) runRelease(ctx context.Context, candidate releaseCandidate) {
 	defer m.wg.Done()
-	if err := m.autoReleaseCollection(ctx, candidate.collectionID, candidate.reason); err != nil {
-		mlog.Warn(ctx, "failed to auto release collection",
-			mlog.FieldCollectionID(candidate.collectionID), mlog.String("releaseReason", string(candidate.reason)), mlog.Err(err))
+	if m.shouldReleaseQueued(ctx, candidate) && ctx.Err() == nil {
+		if err := m.autoReleaseCollection(ctx, candidate.collectionID, candidate.reason); err != nil {
+			mlog.Warn(ctx, "failed to auto release collection",
+				mlog.FieldCollectionID(candidate.collectionID), mlog.String("releaseReason", string(candidate.reason)), mlog.Err(err))
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.removeReleaseLocked(candidate)
 	m.releasesInFlight--
 	m.dispatchReleasesLocked(ctx)
+}
+
+func (m *collectionUsageManager) shouldReleaseQueued(ctx context.Context, candidate releaseCandidate) bool {
+	cfg := m.s.qviewsRuntime.loadConfigStore.GetConfig(candidate.collectionID)
+	if cfg == nil {
+		return false
+	}
+	tti, err := m.tti(ctx, candidate.collectionID)
+	if err != nil || tti < 0 {
+		return false
+	}
+	if candidate.reason == releaseReasonMemoryPressure && !m.collectionReady(candidate.collectionID) {
+		return false
+	}
+	reported := latestReportedActivity(cfg, m.s.qviewsRuntime.viewFeedback.GetPlanningSnapshot())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lastActive, tracked := m.lastActiveUnixNanos[candidate.collectionID]
+	if !m.enabled || !tracked || !m.releasing[candidate.collectionID] {
+		return false
+	}
+	lastActive = max(lastActive, reported)
+	if candidate.reason == releaseReasonMemoryPressure {
+		return lastActive == candidate.lastActiveUnixNanos && underMemoryPressure(cfg, m.pressureSample)
+	}
+	return idleFor(lastActive, tti)
 }
 
 func (m *collectionUsageManager) removeReleaseLocked(candidate releaseCandidate) {
@@ -467,7 +514,7 @@ func (m *collectionUsageManager) autoReleaseCollection(ctx context.Context, coll
 	schema := m.s.meta.GetCollectionSchema(ctx, collectionID)
 	released, err := m.s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
 		CollectionID: collectionID,
-	}, true)
+	}, false)
 	if released {
 		mlog.Info(ctx, "broadcast auto release for collection", mlog.String("event", "collection_auto_released"),
 			mlog.FieldCollectionID(collectionID), mlog.FieldDbName(schema.GetDbName()), mlog.FieldCollectionName(schema.GetName()),
