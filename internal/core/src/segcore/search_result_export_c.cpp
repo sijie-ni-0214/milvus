@@ -1035,6 +1035,7 @@ MaterializeOrderedFields(
     const int64_t* result_seg_offsets,
     int64_t total_rows,
     const folly::CancellationToken& cancel_token,
+    bool use_search_fanout,
     MaterializeSegmentFields&& materialize_segment_fields) {
     OrderedFieldMap ordered_fields;
     if (total_rows == 0 || field_ids.empty()) {
@@ -1073,7 +1074,7 @@ MaterializeOrderedFields(
     };
 
     milvus::segcore::MaterializeOutputSegments(
-        segment_fields, cancel_token, materialize_one);
+        segment_fields, cancel_token, materialize_one, use_search_fanout);
 
     std::vector<milvus::segcore::MergeBase> result_pairs(total_rows);
     for (auto& entry : segment_fields) {
@@ -1277,6 +1278,8 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
 
         std::vector<milvus::FieldId> field_ids(plan->target_entries_.begin(),
                                                plan->target_entries_.end());
+        // A single field is read inline within each segment, so its task can
+        // finish on FANOUT without waiting for ANN work or nested field tasks.
         auto ordered_fields = MaterializeOrderedFields(
             search_results,
             num_search_results,
@@ -1286,6 +1289,7 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
             result_seg_offsets,
             total_rows,
             cancel_token,
+            field_ids.size() == 1,
             [plan, &cancel_token](
                 milvus::segcore::SegmentInternalInterface* segment,
                 OrderedSegmentFields& materialized) {
@@ -1424,6 +1428,7 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
             result_seg_offsets,
             total_rows,
             cancel_token,
+            /*use_search_fanout=*/false,
             [plan, &requested_field_ids, &cancel_token](
                 milvus::segcore::SegmentInternalInterface* segment,
                 OrderedSegmentFields& materialized) {

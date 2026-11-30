@@ -31,13 +31,14 @@
 
 namespace milvus::segcore {
 
-// Run one segment on the caller and multiple segments on SEARCH.
+// Run one segment on the caller and multiple segments on the selected pool.
 // Finish all field reads before returning to the caller for merging.
 template <typename SegmentFields, typename MaterializeSegment>
 void
 MaterializeOutputSegments(std::map<int32_t, SegmentFields>& segment_fields,
                           const folly::CancellationToken& cancel_token,
-                          MaterializeSegment materialize_segment) {
+                          MaterializeSegment materialize_segment,
+                          bool use_search_fanout = false) {
     if (segment_fields.size() == 1) {
         milvus::futures::throwIfCancelled(cancel_token);
         materialize_segment(segment_fields.begin()->second);
@@ -50,7 +51,9 @@ MaterializeOutputSegments(std::map<int32_t, SegmentFields>& segment_fields,
         // can be destroyed, including errors and cancellation.
         storage::DrainFutures(futures);
     });
-    auto* executor = milvus::futures::getSearchCPUExecutor();
+    auto* executor = use_search_fanout
+                         ? milvus::futures::getSearchFanoutCPUExecutor()
+                         : milvus::futures::getSearchCPUExecutor();
     for (auto& entry : segment_fields) {
         milvus::futures::throwIfCancelled(cancel_token);
         auto* materialized = &entry.second;

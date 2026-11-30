@@ -2767,6 +2767,9 @@ TEST(SearchResultExport,
 
     const auto input_plan = SerializeInputPlan(
         {ScalarInputProjection(field_fid, DataType::INT64, "ordered_i64")});
+    auto& fanout_submissions = milvus::monitor::
+        internal_storage_pool_task_submitted_total_search_fanout;
+    const auto submitted_before = fanout_submissions.Value();
     int32_t seg_indices[] = {1, 0, 1};
     int64_t seg_offsets[] = {2, 1, 0};
     ArrowSchema out_schema{};
@@ -2799,6 +2802,7 @@ TEST(SearchResultExport,
     EXPECT_EQ(values->Value(2), values_b[0]);
     EXPECT_EQ(reads_a.load(), 1);
     EXPECT_EQ(reads_b.load(), 1);
+    EXPECT_EQ(fanout_submissions.Value(), submitted_before);
 
     plan->target_entries_ = {field_fid};
     CProto out_proto{};
@@ -2813,6 +2817,7 @@ TEST(SearchResultExport,
     ASSERT_EQ(status.error_code, 0) << status.error_msg;
     EXPECT_EQ(reads_a.load(), 2);
     EXPECT_EQ(reads_b.load(), 2);
+    EXPECT_EQ(fanout_submissions.Value(), submitted_before + 2);
     milvus::proto::schema::SearchResultData result_data;
     ASSERT_TRUE(
         result_data.ParseFromArray(out_proto.proto_blob, out_proto.proto_size));
@@ -2840,6 +2845,7 @@ TEST(SearchResultExport,
     ASSERT_EQ(status.error_code, 0) << status.error_msg;
     EXPECT_EQ(reads_a.load(), 3);
     EXPECT_EQ(reads_b.load(), 2);
+    EXPECT_EQ(fanout_submissions.Value(), submitted_before + 2);
     milvus::proto::schema::SearchResultData single_result_data;
     ASSERT_TRUE(single_result_data.ParseFromArray(single_proto.proto_blob,
                                                   single_proto.proto_size));
