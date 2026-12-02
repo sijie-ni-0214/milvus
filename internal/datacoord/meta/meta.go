@@ -728,6 +728,15 @@ func (m *Meta) DropSegments(ctx context.Context, candidates []*SegmentInfo) (int
 		if current == nil || current.SegmentInfo != candidate.SegmentInfo || current.GetState() != commonpb.SegmentState_Dropped {
 			continue
 		}
+		if isEmptySegmentChangeOutput(current) {
+			m.groupMu.RLock()
+			groupID := m.stagedSegmentToGroup[current.GetID()]
+			m.groupMu.RUnlock()
+			if groupID != 0 {
+				// Keep the durable no-output record until its group finishes.
+				continue
+			}
+		}
 		records = append(records, current.SegmentInfo)
 	}
 	if len(records) == 0 {

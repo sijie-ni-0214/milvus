@@ -42,9 +42,11 @@ func TestDropSegmentsRevalidatesImmutableProto(t *testing.T) {
 	m, err := NewMemoryMeta(t)
 	require.NoError(t, err)
 	ctx := context.Background()
-	for _, id := range []int64{1, 2, 3} {
+	for _, id := range []int64{1, 2, 3, 4} {
 		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 10, PartitionID: 20, State: commonpb.SegmentState_Dropped})))
 	}
+	m.stagedSegmentToGroup = map[int64]int64{4: 1}
+	stagedEmpty := m.GetSegment(ctx, 4)
 	current, stale, live := m.GetSegment(ctx, 1), m.GetSegment(ctx, 2), m.GetSegment(ctx, 3)
 	replacement := proto.Clone(stale.SegmentInfo).(*datapb.SegmentInfo)
 	m.Segments.SetSegment(2, NewSegmentInfo(replacement))
@@ -59,7 +61,7 @@ func TestDropSegmentsRevalidatesImmutableProto(t *testing.T) {
 		deleted = records
 		return nil
 	}}
-	count, err := m.DropSegments(ctx, []*SegmentInfo{current, stale, live, current, nil, NewSegmentInfo(&datapb.SegmentInfo{ID: 99})})
+	count, err := m.DropSegments(ctx, []*SegmentInfo{current, stale, live, stagedEmpty, current, nil, NewSegmentInfo(&datapb.SegmentInfo{ID: 99})})
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 	require.Len(t, deleted, 1)
@@ -67,6 +69,7 @@ func TestDropSegmentsRevalidatesImmutableProto(t *testing.T) {
 	require.Nil(t, m.GetSegment(ctx, 1))
 	require.Same(t, replacement, m.GetSegment(ctx, 2).SegmentInfo)
 	require.Same(t, liveReplacement, m.GetSegment(ctx, 3).SegmentInfo)
+	require.Same(t, stagedEmpty.SegmentInfo, m.GetSegment(ctx, 4).SegmentInfo)
 }
 
 func TestDropSegmentsFailureKeepsMemoryForRetry(t *testing.T) {

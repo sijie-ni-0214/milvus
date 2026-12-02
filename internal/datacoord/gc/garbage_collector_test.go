@@ -3259,7 +3259,7 @@ func TestGarbageCollector_DroppedSegmentIndexHelpers(t *testing.T) {
 		Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 	}))
 
-	segIndexes, indexFiles, blocked, indexRecords := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
+	segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
 	require.Equal(t, GcNotBlocked, blocked)
 	require.Len(t, segIndexes, 1)
 	assert.Equal(t, segIdx.BuildID, segIndexes[0].BuildID)
@@ -3272,7 +3272,9 @@ func TestGarbageCollector_DroppedSegmentIndexHelpers(t *testing.T) {
 	removed, err := gc.Option.IndexMeta.RemoveSegmentIndexes(ctx, nil)
 	require.NoError(t, err)
 	assert.Zero(t, removed)
-	removed, err = gc.Option.IndexMeta.RemoveSegmentIndexes(ctx, indexRecords)
+	record, found := gc.Option.IndexMeta.GetIndexJob(segIndexes[0].BuildID)
+	require.True(t, found)
+	removed, err = gc.Option.IndexMeta.RemoveSegmentIndexes(ctx, []*model.SegmentIndex{record})
 	require.NoError(t, err)
 	assert.Equal(t, 1, removed)
 	assert.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(segment.ID))
@@ -3292,7 +3294,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_BlockedReturnsNilFiles(t *
 		}).Build()
 	defer mockIsBlocked.UnPatch()
 
-	segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
+	segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
 	assert.Equal(t, gcBlockedBySnapshot, blocked)
 	assert.Nil(t, indexFiles)
 	assert.Len(t, segIndexes, 1)
@@ -3305,7 +3307,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_EdgeCases(t *testing.T) {
 		gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 			Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 		}))
-		segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), 9999)
+		segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), 9999)
 		assert.Equal(t, GcNotBlocked, blocked)
 		assert.Nil(t, segIndexes)
 		assert.Nil(t, indexFiles)
@@ -3320,7 +3322,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_EdgeCases(t *testing.T) {
 		gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 			Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 		}))
-		segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
+		segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
 		assert.Equal(t, GcNotBlocked, blocked)
 		require.Len(t, segIndexes, 1)
 		assert.Equal(t, segIdx.BuildID, segIndexes[0].BuildID)
@@ -3337,7 +3339,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_EdgeCases(t *testing.T) {
 		mockIsBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).Return(false).Build()
 		defer mockIsBlocked.UnPatch()
 
-		segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
+		segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segment.ID)
 		assert.Equal(t, GcNotBlocked, blocked)
 		require.Len(t, segIndexes, 1)
 		assert.NotEmpty(t, indexFiles)
@@ -3379,7 +3381,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_ManifestUnreadable(t *test
 		exists := mockey.Mock((*storage.LocalChunkManager).Exist).Return(true, nil).Build()
 		defer exists.UnPatch()
 
-		_, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+		_, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 		assert.Equal(t, gcBlockedByManifest, blocked)
 		assert.Nil(t, indexFiles)
 	})
@@ -3389,7 +3391,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_ManifestUnreadable(t *test
 		exists := mockey.Mock((*storage.LocalChunkManager).Exist).Return(false, nil).Build()
 		defer exists.UnPatch()
 
-		_, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+		_, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 		assert.Equal(t, GcNotBlocked, blocked)
 		assert.Nil(t, indexFiles)
 	})
@@ -3400,7 +3402,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_ManifestUnreadable(t *test
 			Return(false, merr.WrapErrIoFailedReason("list failed")).Build()
 		defer exists.UnPatch()
 
-		_, _, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+		_, _, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 		assert.Equal(t, gcBlockedByManifest, blocked)
 	})
 }
@@ -3709,7 +3711,7 @@ func TestGarbageCollector_recycleDroppedSegment_MissingLocalV3DataStillRemovesMe
 	segment.StorageVersion = storage.StorageV3
 	segment.ManifestPath = packed.MarshalManifestPath(basePath, 1)
 	gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
-	_, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(ctx, NewGCManifestReadIO(t), segment.ID)
+	_, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(ctx, NewGCManifestReadIO(t), segment.ID)
 	require.Equal(t, GcNotBlocked, blocked)
 	require.NotEmpty(t, indexFiles)
 	for file := range indexFiles {
@@ -4604,7 +4606,7 @@ func TestGarbageCollector_DroppedSegmentIndexFilesComeFromManifestAfterReload(t 
 	gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 		Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 	}))
-	segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+	segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 	assert.Equal(t, GcNotBlocked, blocked)
 	assert.Empty(t, segIndexes)
 	require.NotEmpty(t, indexFiles,
@@ -4665,7 +4667,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_UnionsRecordsAndManifest(t
 	gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 		Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 	}))
-	segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+	segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 	assert.Equal(t, GcNotBlocked, blocked)
 	require.Len(t, segIndexes, 1)
 	assert.Contains(t, indexFiles, "/tmp/test/index_files/6200/1/10/3201/manifest-file",
@@ -4722,7 +4724,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_InvalidManifestEntryBlocks
 	}))
 	counter := metrics.GarbageCollectorInvalidManifestCount.WithLabelValues(paramtable.GetStringNodeID())
 	before := testutil.ToFloat64(counter)
-	_, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+	_, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 	assert.Equal(t, gcBlockedByManifest, blocked)
 	assert.Nil(t, indexFiles)
 	assert.Equal(t, before+1, testutil.ToFloat64(counter))
@@ -4759,7 +4761,7 @@ func TestGarbageCollector_getDroppedSegmentIndexFiles_SkipsUnmarkedManifestWhenD
 	gc := NewGarbageCollector(m, dcmeta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 		Cli: storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test")),
 	}))
-	segIndexes, indexFiles, blocked, _ := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
+	segIndexes, indexFiles, blocked := gc.GetDroppedSegmentIndexFiles(context.TODO(), NewGCManifestReadIO(t), segmentID)
 	assert.Equal(t, GcNotBlocked, blocked)
 	assert.Empty(t, segIndexes)
 	assert.Empty(t, indexFiles)
@@ -5548,7 +5550,7 @@ func TestDroppedSegmentBatchRechecksManifestBeforeDeletion(t *testing.T) {
 	gc.recycleDroppedSegmentBatch(ctx, batch)
 	require.Len(t, cm.calls, 1)
 	require.Equal(t, updated.GetManifestPath(), m.GetSegment(ctx, 1).GetManifestPath())
-	require.Len(t, dm.IndexMeta.GetAllSegmentIndexes(1), 1)
+	require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(1), 1)
 	require.Nil(t, m.GetSegment(ctx, 2))
 }
 

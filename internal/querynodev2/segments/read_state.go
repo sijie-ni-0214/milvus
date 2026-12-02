@@ -18,6 +18,7 @@ import (
 // reference; each query retains another reference until result reduction ends.
 type ReadState interface {
 	Segment
+	Prewarm(context.Context, []int64) error
 	RetainReadState() func()
 	ReleaseReadState()
 }
