@@ -236,6 +236,14 @@ LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request,
     return false;
 }
 
+std::optional<LoadAdmissionLease>
+LoadAdmissionController::TryAcquireLease(LoadAdmissionRequest request,
+                                         LoadAdmissionPriority priority) {
+    if (!TryAcquire(request, priority))
+        return std::nullopt;
+    return LoadAdmissionLease(this, request);
+}
+
 void
 LoadAdmissionController::Release(const LoadAdmissionRequest request) {
     PendingResolution resolution;

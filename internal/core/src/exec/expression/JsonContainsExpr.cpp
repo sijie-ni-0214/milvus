@@ -688,13 +688,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
                 ShreddingArrayBsonContainsAnyExecutor<GetType> executor(
                     arg_set_);
 
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -934,13 +934,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
                 TargetBitmap target_valid(active_count_, true);
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsArrayExecutor executor(elements);
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -1419,13 +1419,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
                 ShreddingArrayBsonContainsAllExecutor<GetType> executor(
                     *elements);
 
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -1758,13 +1758,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsAllWithDiffTypeExecutor executor(
                     elements, elements_index);
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -2060,13 +2060,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
                 TargetBitmap target_valid(active_count_, true);
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsAllArrayExecutor executor(elements);
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);
@@ -2344,13 +2344,13 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsAnyWithDiffTypeExecutor executor(
                     elements);
-                index->ExecutorForShreddingData<std::string_view>(
-                    op_ctx_,
-                    target_field,
-                    executor,
-                    nullptr,
-                    target_res_view,
-                    target_valid_view);
+                index->ScanShreddingData<std::string_view>(PrefetchGroup(),
+                                                           op_ctx_,
+                                                           target_field,
+                                                           executor,
+                                                           nullptr,
+                                                           target_res_view,
+                                                           target_valid_view);
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
                                                      active_count_);

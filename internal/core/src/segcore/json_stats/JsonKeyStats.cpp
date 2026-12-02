@@ -197,8 +197,7 @@ namespace {
 
 bool
 PrefetchCanceled(OpContext* ctx) {
-    return PrefetchExecutor::IsStopped() ||
-           (ctx && ctx->cancellation_token.isCancellationRequested());
+    return PrefetchExecutor::IsStopped(ctx);
 }
 
 void
@@ -208,11 +207,16 @@ PrefetchStatsColumn(OpContext* ctx,
     if (PrefetchCanceled(ctx) || (batch && !batch->Claim(column))) {
         return;
     }
+    column->Prepare(ctx);
+    const auto count = column->num_chunks();
+    if (batch && batch->UsesScanWindows() && count > 1 &&
+        column->MakeCellPrefetchSource(ctx).read) {
+        return;
+    }
     // Release each pin before requesting the next cell so a projection need
     // not fit in cache as a unit.
-    const auto count = column->num_chunks();
     for (int64_t cell = 0; cell < count && !PrefetchCanceled(ctx); ++cell) {
-        column->PrefetchChunks(ctx, {cell});
+        column->PrefetchChunks(ctx, {cell}, /*speculative=*/true);
     }
 }
 

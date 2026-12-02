@@ -16,10 +16,7 @@
 
 #pragma once
 
-#include <chrono>
-#include <folly/futures/Future.h>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -28,8 +25,6 @@
 #include "exec/expression/Expr.h"
 #include "exec/operator/Operator.h"
 #include "exec/QueryContext.h"
-#include "log/Log.h"
-#include "monitor/QueryMetrics.h"
 
 namespace milvus {
 namespace exec {
@@ -73,49 +68,6 @@ class PhyMvccNode : public Operator {
         return "PhyMvccNode";
     }
 
-    void
-    PrefetchAsync(const milvus::PrefetchExecutor& prefetch_pool) override {
-        auto self = std::static_pointer_cast<PhyMvccNode>(shared_from_this());
-        auto* query_context =
-            self->operator_context_->get_exec_context()->get_query_context();
-        auto search_info = query_context->get_search_info();
-        auto trace_id =
-            milvus::tracer::GetTraceIDAsHexStr(&search_info.trace_ctx_);
-        if (trace_id.empty()) {
-            trace_id = milvus::tracer::GetRequestTraceID(
-                query_context->get_op_context());
-        }
-        const auto submit_time = std::chrono::steady_clock::now();
-        prefetch_future_.emplace(
-            prefetch_pool.Submit([self, trace_id, submit_time]() {
-                milvus::tracer::ScopedRequestTraceID trace_scope(trace_id);
-                const auto started = milvus::monitor::QueryStageClock::now();
-                auto* query_context =
-                    self->operator_context_->get_exec_context()
-                        ->get_query_context();
-                auto* op_context = query_context->get_op_context();
-                milvus::tracer::ScopedOpContextTraceID op_trace(op_context,
-                                                                trace_id);
-                milvus::monitor::ObserveQueryStage(
-                    milvus::monitor::QueryStage::MvccPrefetchQueue,
-                    started - submit_time);
-                milvus::monitor::QueryStageTimer run_timer(
-                    milvus::monitor::QueryStage::MvccPrefetchRun);
-                self->segment_->prefetch_chunks(op_context, TimestampFieldID);
-            }));
-    }
-
-    void
-    WaitPrefetch() override {
-        if (prefetch_future_.has_value()) {
-            auto future = std::move(*prefetch_future_);
-            prefetch_future_.reset();
-            milvus::monitor::QueryStageTimer wait_timer(
-                milvus::monitor::QueryStage::MvccPrefetchWait);
-            std::move(future).get();
-        }
-    }
-
  private:
     const segcore::SegmentInternalInterface* segment_;
     milvus::Timestamp query_timestamp_;
@@ -123,7 +75,6 @@ class PhyMvccNode : public Operator {
     bool is_finished_{false};
     bool is_source_node_{false};
     milvus::Timestamp collection_ttl_timestamp_;
-    std::optional<folly::Future<folly::Unit>> prefetch_future_;
 };
 
 }  // namespace exec

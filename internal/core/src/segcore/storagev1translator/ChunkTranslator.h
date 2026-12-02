@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "cachinglayer/Translator.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "common/Chunk.h"
 #include "common/ChunkTarget.h"
 #include "common/type_c.h"
@@ -57,7 +58,9 @@ virtual_chunk_config(int64_t total_row_count,
                      std::vector<int64_t>& vcid_to_cid_arr);
 
 // For this translator each Chunk is a CacheCell, cid_t == uid_t.
-class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
+class ChunkTranslator
+    : public milvus::cachinglayer::Translator<milvus::Chunk>,
+      public milvus::cachinglayer::StreamingTranslator<milvus::Chunk> {
  public:
     struct FileInfo {
         std::string file_path;
@@ -95,6 +98,12 @@ class ChunkTranslator : public milvus::cachinglayer::Translator<milvus::Chunk> {
     get_cells_async(
         milvus::OpContext* ctx,
         const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+
+    folly::coro::Task<void>
+    load_cells(OpContext* ctx,
+               const std::vector<cachinglayer::cid_t>& cids,
+               Publish publish,
+               bool speculative) override;
 
     milvus::cachinglayer::Meta*
     meta() override {

@@ -16,7 +16,11 @@
 
 #include "common/PrefetchExecutor.h"
 
+#include <mutex>
 #include <folly/ScopeGuard.h>
+#include "common/OpContext.h"
+#include "common/GroupedTaskQueue.h"
+#include "storage/PrefetchThreadPool.h"
 
 namespace milvus {
 namespace {
@@ -34,14 +38,29 @@ struct PendingPrefetch {
 };
 }  // namespace
 
+struct PrefetchExecutor::Dispatcher {
+    std::mutex mutex;
+    GroupedTaskQueue<uint64_t, folly::Function<void()>> ready;
+};
+
+PrefetchExecutor
+PrefetchExecutor::ForRequest(uint64_t group, folly::CancellationToken stop) {
+    static auto dispatcher = std::make_shared<Dispatcher>();
+    PrefetchExecutor executor(GetPrefetchThreadPool(), std::move(stop));
+    executor.dispatcher_ = dispatcher;
+    executor.group_ = group;
+    return executor;
+}
+
 bool
-PrefetchExecutor::IsStopped() {
-    return worker_stop && worker_stop->isCancellationRequested();
+PrefetchExecutor::IsStopped(const OpContext* ctx) {
+    return (ctx && ctx->cancellation_token.isCancellationRequested()) ||
+           (worker_stop && worker_stop->isCancellationRequested());
 }
 
 folly::Future<folly::Unit>
 PrefetchExecutor::Submit(folly::Function<void()> work) const {
-    if (stop_.isCancellationRequested()) {
+    if (!pool_ || stop_.isCancellationRequested()) {
         return folly::makeFuture();
     }
     auto job = std::make_shared<PendingPrefetch>();
@@ -50,7 +69,9 @@ PrefetchExecutor::Submit(folly::Function<void()> work) const {
     auto on_stop = std::make_unique<folly::CancellationCallback>(
         stop_, [job] { job->Discard(); });
 
-    pool_->add([job, stop = stop_, on_stop = std::move(on_stop)]() mutable {
+    folly::Function<void()> run = [job,
+                                   stop = stop_,
+                                   on_stop = std::move(on_stop)]() mutable {
         // Unregistration synchronizes with Discard. Only the worker can
         // claim the callable after reset returns.
         on_stop.reset();
@@ -68,7 +89,24 @@ PrefetchExecutor::Submit(folly::Function<void()> work) const {
             run();
             return folly::unit;
         });
-    });
+    };
+    if (!dispatcher_) {
+        pool_->add(std::move(run));
+    } else {
+        // Pool tickets have no request affinity. Select work when the worker
+        // starts, so a large request cannot fill the executor FIFO ahead of others.
+        std::lock_guard lock(dispatcher_->mutex);
+        pool_->add([dispatcher = dispatcher_] {
+            auto task = [&] {
+                std::lock_guard lock(dispatcher->mutex);
+                return dispatcher->ready.Pop();
+            }();
+            if (task) {
+                task();
+            }
+        });
+        dispatcher_->ready.Push(group_, std::move(run));
+    }
     return future;
 }
 }  // namespace milvus

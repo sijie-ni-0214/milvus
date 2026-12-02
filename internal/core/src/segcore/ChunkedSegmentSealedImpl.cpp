@@ -59,6 +59,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Translator.h"
+#include "common/PrefetchContext.h"
 #include "common/PrefetchExecutor.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
@@ -3973,46 +3974,45 @@ ChunkedSegmentSealedImpl::prefetch_chunks(
     milvus::OpContext* op_ctx,
     FieldId field_id,
     const std::vector<int64_t>& chunk_ids) const {
+    if (chunk_ids.empty() || PrefetchExecutor::IsStopped(op_ctx)) {
+        return;
+    }
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
     if (auto column = get_column(snapshot->runtime, field_id)) {
-        if (!PrefetchExecutor::IsStopped()) {
-            column->PrefetchChunks(op_ctx, chunk_ids);
-        }
+        column->PrefetchChunks(op_ctx, chunk_ids, /*speculative=*/true);
     }
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    if (PrefetchExecutor::IsStopped()) {
-        return;
-    }
-    auto snapshot = CapturePublishedState();
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+ChunkedSegmentSealedImpl::PrefetchColumn(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<ChunkedColumnInterface>& column) {
+    if (column && !PrefetchExecutor::IsStopped(op_ctx)) {
         // num_chunks may synchronously open a cold manifest reader.
         milvus::monitor::QueryStageTimer prepare_timer(
             milvus::monitor::QueryStage::FieldPrefetchPrepare);
+        column->Prepare(op_ctx);
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
         std::iota(ids.begin(), ids.end(), 0);
-        if (PrefetchExecutor::IsStopped()) {
+        if (PrefetchExecutor::IsStopped(op_ctx)) {
             return;
         }
         prepare_timer.End();
         // Includes cache admission, storage I/O, conversion and publication.
         milvus::monitor::QueryStageTimer load_timer(
             milvus::monitor::QueryStage::FieldPrefetchLoad);
-        column->PrefetchChunks(op_ctx, ids);
+        column->PrefetchChunks(op_ctx, ids, /*speculative=*/true);
     }
 }
 
 void
 ChunkedSegmentSealedImpl::prefetch_chunks(milvus::OpContext* op_ctx,
                                           FieldId field_id) const {
-    std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, field_id);
+    PrefetchColumn(op_ctx,
+                   get_column(CapturePublishedState()->runtime, field_id));
 }
 
 // Prewarm pins a field's chunks in runs of about one load batch, estimated as
@@ -11933,16 +11933,40 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
     return true;
 }
 
+bool
+ChunkedSegmentSealedImpl::MayBenefitFromPrefetch(FieldId field_id,
+                                                 bool vector_search) const {
+    auto runtime = CapturePublishedState()->runtime;
+    if (!runtime) {
+        return false;
+    }
+    if (vector_search) {
+        for (const auto& entry : runtime->indexes.Entries(field_id)) {
+            if (is_vector_registration(entry)) {
+                auto index = runtime->indexes.PeekIndex(entry.key);
+                return !index || !index->IsCached();
+            }
+        }
+    } else if (runtime->indexes.HasColdIndex(field_id)) {
+        return true;
+    }
+    auto column = BorrowColumn(runtime, field_id);
+    return column &&
+           (vector_search || column->GetLocalFormat() ==
+                                 ChunkedColumnInterface::LocalFormat::Raw) &&
+           !column->AllCellsCached();
+}
+
 void
 ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
                                           FieldId field_id) const {
-    std::shared_lock vector_state_lck(mutex_);
-    if (PrefetchExecutor::IsStopped()) {
+    if (PrefetchExecutor::IsStopped(op_ctx)) {
         return;
     }
     auto runtime = CaptureRuntimeResourceState();
-    auto index_reader = CreateIndexReader(op_ctx, runtime, field_id);
-    if (PrefetchExecutor::IsStopped()) {
+    ScopedPrefetchOpContext prefetch(op_ctx);
+    auto index_reader = CreateIndexReader(prefetch.get(), runtime, field_id);
+    if (PrefetchExecutor::IsStopped(op_ctx)) {
         return;
     }
     if (index_reader) {
@@ -11951,7 +11975,21 @@ ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
         AssertInfo(vector != nullptr, "invalid vector reader");
         index_reader->Prefetch();
     } else {
-        this->prefetch_chunks_locked(op_ctx, field_id);
+        auto column = get_column(runtime, field_id);
+        if (!column) {
+            return;
+        }
+        column->Prepare(prefetch.get());
+        if (column->num_chunks() > 1 &&
+            column->MakeCellPrefetchSource(prefetch.get()).read) {
+            // The vector field and its first cell are already known while the
+            // filter runs. The raw search kernel submits subsequent batches.
+            prefetch.ctx.cancellation_token = {};
+            column->PrefetchChunks(
+                prefetch.get(), {0}, /*speculative=*/true);
+            return;
+        }
+        PrefetchColumn(op_ctx, column);
     }
 }
 

@@ -94,8 +94,9 @@ class TestMetricsColumn : public ChunkedColumnInterface {
 
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
-                   const std::vector<int64_t>& chunk_ids) const override {
-        return column_->PrefetchChunks(op_ctx, chunk_ids);
+                   const std::vector<int64_t>& chunk_ids,
+                   bool speculative) const override {
+        column_->PrefetchChunks(op_ctx, chunk_ids, speculative);
     }
 
     bool

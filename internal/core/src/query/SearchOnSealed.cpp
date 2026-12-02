@@ -302,10 +302,23 @@ SearchOnSealedColumn(const FieldMeta& field,
                              search_info.round_decimal_);
 
     int64_t offset = 0;
-    auto vector_chunks = column->GetAllChunks(op_context);
+    column->Prepare(op_context);
     auto num_chunk = column->num_chunks();
+    std::unique_ptr<milvus::detail::CellPrefetchWindow> window;
+    // Iterator kernels can retain raw pointers from several chunks at once.
+    if (!use_vector_iterator) {
+        window = milvus::detail::MakeCellPrefetchWindow(
+            *column,
+            op_context,
+            search_info.prefetch_group_,
+            num_chunk,
+            [](int64_t id) { return id; });
+    }
+    auto vector_chunks = window ? std::vector<PinWrapper<Chunk*>>{}
+                                : column->GetAllChunks(op_context);
     for (int i = 0; i < num_chunk; ++i) {
-        const auto& pw = vector_chunks[i];
+        auto pin = window ? window->Pin(i, i) : PinWrapper<Chunk*>{};
+        const auto& pw = window ? pin : vector_chunks[i];
         auto vec_data = pw.get()->Data();
         auto chunk_size = column->chunk_row_nums(i);
         if (has_offset_mapping) {

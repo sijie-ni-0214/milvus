@@ -79,8 +79,17 @@ class RawExprCacheAdapter final : public Expr {
 
     bool
     PrefetchReady() const override {
-        return (!prefetch_future_ || prefetch_future_->isReady()) &&
-               input_->PrefetchReady();
+        return prefetch_task_.IsReady() && input_->PrefetchReady();
+    }
+
+    void
+    CancelPrefetch() override {
+        prefetch_task_.Cancel();
+    }
+
+    void
+    DrainPrefetch() override {
+        prefetch_task_.CancelAndJoin();
     }
 
     const std::shared_ptr<SegmentExpr>&
@@ -140,7 +149,7 @@ class RawExprCacheAdapter final : public Expr {
     const bool enable_cache_write_;
     State state_;
     std::once_flag lookup_once_;
-    std::optional<folly::Future<folly::Unit>> prefetch_future_;
+    BestEffortPrefetchTask prefetch_task_;
 };
 
 // Called once after the existing expression optimization pass while the

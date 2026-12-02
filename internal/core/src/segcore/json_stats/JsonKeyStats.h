@@ -106,6 +106,14 @@ CreateJsonStatsRowRanges(const std::vector<FieldDataPtr>& field_datas,
 // column/slot identity keeps it stable across reopen, without pinning its cells.
 class JsonStatsPrefetchBatch {
  public:
+    explicit JsonStatsPrefetchBatch(bool use_scan_windows = false)
+        : use_scan_windows_(use_scan_windows) {
+    }
+    bool
+    UsesScanWindows() const {
+        return use_scan_windows_;
+    }
+
     bool
     Claim(std::shared_ptr<const void> resource) {
         std::lock_guard lock(mutex_);
@@ -113,6 +121,7 @@ class JsonStatsPrefetchBatch {
     }
 
  private:
+    bool use_scan_windows_;
     std::mutex mutex_;
     std::unordered_set<std::shared_ptr<const void>> resources_;
 };
@@ -249,7 +258,8 @@ class JsonKeyStats {
     int64_t
     ExecutorForGettingValid(milvus::OpContext* op_ctx,
                             const std::string& path,
-                            TargetBitmapView valid_res) {
+                            TargetBitmapView valid_res,
+                            std::optional<uint64_t> group = {}) {
         size_t processed_size = 0;
         // if path is not in shredding_columns_, return 0
         if (shredding_columns_.find(path) == shredding_columns_.end()) {
@@ -258,10 +268,23 @@ class JsonKeyStats {
         auto column = shredding_columns_[path];
         auto num_data_chunk = column->num_chunks();
 
+        auto window = column->IsNullable()
+                          ? milvus::detail::MakeCellPrefetchWindow(
+                                *column,
+                                op_ctx,
+                                group,
+                                num_data_chunk,
+                                [](int64_t id) { return id; })
+                          : nullptr;
         for (size_t i = 0; i < num_data_chunk; i++) {
             auto chunk_size = column->chunk_row_nums(i);
-            column->ApplyValidDataInChunk(
-                op_ctx, i, 0, chunk_size, valid_res + processed_size);
+            if (window && chunk_size) {
+                window->Pin(i, i).get()->ApplyValidityMask(
+                    0, chunk_size, valid_res + processed_size);
+            } else {
+                column->ApplyValidDataInChunk(
+                    op_ctx, i, 0, chunk_size, valid_res + processed_size);
+            }
             processed_size += chunk_size;
         }
         AssertInfo(processed_size == valid_res.size(),
@@ -283,6 +306,29 @@ class JsonKeyStats {
         TargetBitmapView res,
         TargetBitmapView valid_res,
         ValTypes... values) {
+        return ScanShreddingData<T>({},
+                                    op_ctx,
+                                    path,
+                                    std::move(func),
+                                    std::move(skip_func),
+                                    res,
+                                    valid_res,
+                                    std::forward<ValTypes>(values)...);
+    }
+
+    template <typename T, typename FUNC, typename... ValTypes>
+    int64_t
+    ScanShreddingData(
+        std::optional<uint64_t> group,
+        milvus::OpContext* op_ctx,
+        // path is field_name in shredding_columns_
+        const std::string& path,
+        FUNC func,
+        std::function<bool(const milvus::SkipIndex&, std::string, int)>
+            skip_func,
+        TargetBitmapView res,
+        TargetBitmapView valid_res,
+        ValTypes... values) {
         milvus::detail::ColumnFilterPtr filter;
         if (skip_func) {
             filter = std::make_shared<milvus::detail::ColumnFilter>(
@@ -292,8 +338,14 @@ class JsonKeyStats {
                     return skip_func(skip_index_, path, cell_id);
                 });
         }
-        return ScanShreddingData<T>(
-            op_ctx, path, func, filter, res, valid_res, values...);
+        return ScanShreddingDataWithFilter<T>(group,
+                                               op_ctx,
+                                               path,
+                                               func,
+                                               std::move(filter),
+                                               res,
+                                               valid_res,
+                                               values...);
     }
 
     // EXISTS has already resolved the rows set in resolved. Skip their entire
@@ -326,20 +378,21 @@ class JsonKeyStats {
             // These rows already have their final result. Their array-column
             // validity must not trigger a payload pin or clear that result.
             /*skipped_validity_required=*/false);
-        return ScanShreddingData<T>(
-            op_ctx, path, func, filter, res, valid_res, resolved);
+        return ScanShreddingDataWithFilter<T>(
+            {}, op_ctx, path, func, std::move(filter), res, valid_res, resolved);
     }
 
  private:
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
-    ScanShreddingData(milvus::OpContext* op_ctx,
-                      const std::string& path,
-                      FUNC& func,
-                      milvus::detail::ColumnFilterPtr filter,
-                      TargetBitmapView res,
-                      TargetBitmapView valid_res,
-                      ValTypes... values) {
+    ScanShreddingDataWithFilter(std::optional<uint64_t> group,
+                                milvus::OpContext* op_ctx,
+                                const std::string& path,
+                                FUNC& func,
+                                milvus::detail::ColumnFilterPtr filter,
+                                TargetBitmapView res,
+                                TargetBitmapView valid_res,
+                                ValTypes... values) {
         int64_t processed_size = 0;
         // if path is not in shredding_columns_, return 0
         if (shredding_columns_.find(path) == shredding_columns_.end()) {
@@ -356,7 +409,8 @@ class JsonKeyStats {
                 ? ChunkedColumnInterface::ScanPinPolicy::CursorOwned
                 : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
         auto options = ChunkedColumnInterface::ScanOptions::ForData(
-            0, TargetTypeOf<T>(), pin_policy);
+            0, TargetTypeOf<T>(), pin_policy, group.has_value());
+        options.prefetch_group = group.value_or(0);
         options.filter = std::move(filter);
         auto cursor = column->Scan(op_ctx, options);
         AssertInfo(cursor != nullptr,

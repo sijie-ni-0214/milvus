@@ -154,9 +154,10 @@ class RecordingColumn : public Base {
 
     void
     PrefetchChunks(OpContext* ctx,
-                   const std::vector<int64_t>& cells) const override {
+                   const std::vector<int64_t>& cells,
+                   bool speculative) const override {
         trace_->prefetched_cells.fetch_add(cells.size());
-        Base::PrefetchChunks(ctx, cells);
+        Base::PrefetchChunks(ctx, cells, speculative);
         if (trace_->after_prefetch) {
             trace_->after_prefetch();
         }

@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
 
 #include <cstdint>
 #include <memory>
@@ -86,7 +88,7 @@ class NoOpPrefetchSegmentExpr final : public InspectableSegmentExpr {
 
  protected:
     void
-    PrefetchRawData() override {
+    PrefetchRawData(OpContext*) override {
         ++prefetch_calls_;
     }
 
@@ -904,6 +906,11 @@ TEST_F(OffsetsEvalCorrectnessTest, DirectScanDelegatesPrefetchToColumn) {
     // legacy prefetch hook must not be involved once Scan is selected.
     EXPECT_EQ(seg_expr.PrefetchCalls(), 0);
     EXPECT_TRUE(column->CellsLoaded(first_cell, std::size(first_cell)));
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!column->CellsLoaded(second_cell, std::size(second_cell)) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     EXPECT_TRUE(column->CellsLoaded(second_cell, std::size(second_cell)));
 }
 

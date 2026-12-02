@@ -401,10 +401,25 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
     return folly::coro::blockingWait(get_cells_async(ctx, cids));
 }
 
-folly::coro::Task<std::vector<
-    std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>>>
+folly::coro::Task<GroupChunkTranslator::CellResults>
 GroupChunkTranslator::get_cells_async(
-    milvus::OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    OpContext* ctx, const std::vector<cachinglayer::cid_t>& cids) {
+    return load_impl(ctx, cids, {}, false);
+}
+
+folly::coro::Task<void>
+GroupChunkTranslator::load_cells(OpContext* ctx,
+                                 const std::vector<cachinglayer::cid_t>& cids,
+                                 Publish publish,
+                                 bool speculative) {
+    co_await load_impl(ctx, cids, std::move(publish), speculative);
+}
+
+folly::coro::Task<GroupChunkTranslator::CellResults>
+GroupChunkTranslator::load_impl(OpContext* ctx,
+                                const std::vector<cachinglayer::cid_t>& cids,
+                                Publish publish,
+                                bool speculative) {
     const auto t1 = std::chrono::high_resolution_clock::now();
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     const auto caller_token =
@@ -498,7 +513,9 @@ GroupChunkTranslator::get_cells_async(
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
         priority,
-        std::move(finalize_cell));
+        std::move(finalize_cell),
+        publish,
+        speculative);
 
     LOG_INFO(
         "[StorageV2] translator {} completed {} batch tasks for column group "
@@ -506,6 +523,10 @@ GroupChunkTranslator::get_cells_async(
         key_,
         loaded_batches.size(),
         column_group_info_.field_id);
+
+    if (publish) {
+        co_return cells;
+    }
 
     std::unordered_map<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>
         completed_cells;

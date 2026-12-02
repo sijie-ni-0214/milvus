@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <chrono>
 #include <cstddef>
 #include <list>
@@ -119,6 +121,10 @@ class LoadAdmissionController {
     // avoid blocking while they still own inflight work.
     [[nodiscard]] bool
     TryAcquire(LoadAdmissionRequest request, LoadAdmissionPriority priority);
+
+    [[nodiscard]] std::optional<LoadAdmissionLease>
+    TryAcquireLease(LoadAdmissionRequest request,
+                    LoadAdmissionPriority priority);
 
     // Releases exactly the request associated with a successful blocking or
     // TryAcquire admission. Never release a reservation also owned by a lease.

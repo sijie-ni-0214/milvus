@@ -176,7 +176,8 @@ class PhyCompareFilterExpr : public Expr {
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
-        int64_t batch_size)
+        int64_t batch_size,
+        std::optional<uint64_t> prefetch_group = std::nullopt)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
@@ -184,6 +185,7 @@ class PhyCompareFilterExpr : public Expr {
           active_count_(active_count),
           segment_chunk_reader_(op_ctx, segment, active_count),
           batch_size_(batch_size),
+          prefetch_group_(prefetch_group),
           expr_(expr),
           left_value_lookup_(segment,
                              op_ctx,
@@ -222,13 +224,15 @@ class PhyCompareFilterExpr : public Expr {
 
     void
     MoveCursor() override {
-        // Scan cursors receive the absolute segment position on every call.
-        // A short-circuited compare window therefore advances only execution
-        // state; the next evaluated call seeks both cursors forward.
         current_data_global_pos_ += GetNextBatchSize();
         if (left_data_scan_cursor_ == nullptr) {
             MoveCursorInternal();
+            return;
         }
+        if (left_data_column_->GetLocalFormat() == ChunkedColumnInterface::LocalFormat::Raw)
+            left_data_scan_cursor_->Seek(current_data_global_pos_);
+        if (right_data_column_->GetLocalFormat() == ChunkedColumnInterface::LocalFormat::Raw)
+            right_data_scan_cursor_->Seek(current_data_global_pos_);
     }
 
     void
@@ -350,14 +354,22 @@ class PhyCompareFilterExpr : public Expr {
 
         const auto offset_view = ChunkedColumnInterface::OffsetView::From(
             input->data(), static_cast<int64_t>(input->size()));
-        auto left_take =
-            left_column->Take(op_ctx_,
-                              ChunkedColumnInterface::TakeOptions{
-                                  offset_view, DataTargetType<T>()});
-        auto right_take =
-            right_column->Take(op_ctx_,
-                               ChunkedColumnInterface::TakeOptions{
-                                   offset_view, DataTargetType<U>()});
+        auto left_take = left_column->Take(
+            op_ctx_,
+            ChunkedColumnInterface::TakeOptions{offset_view,
+                                                DataTargetType<T>(),
+                                                nullptr,
+                                                TakePinPolicy::CurrentCell,
+                                                nullptr,
+                                                prefetch_group_});
+        auto right_take = right_column->Take(
+            op_ctx_,
+            ChunkedColumnInterface::TakeOptions{offset_view,
+                                                DataTargetType<U>(),
+                                                nullptr,
+                                                TakePinPolicy::CurrentCell,
+                                                nullptr,
+                                                prefetch_group_});
         if (left_take == nullptr || right_take == nullptr) {
             return -1;
         }
@@ -748,14 +760,17 @@ class PhyCompareFilterExpr : public Expr {
                         .get_scan_cursor_owns_pin()
                     ? ChunkedColumnInterface::ScanPinPolicy::CursorOwned
                     : ChunkedColumnInterface::ScanPinPolicy::ResultOwned;
-            auto left_cursor = left_data_column_->Scan(
-                op_ctx_,
-                ChunkedColumnInterface::ScanOptions::ForData(
-                    window_start, DataTargetType<T>(), pin_policy));
-            auto right_cursor = right_data_column_->Scan(
-                op_ctx_,
-                ChunkedColumnInterface::ScanOptions::ForData(
-                    window_start, DataTargetType<U>(), pin_policy));
+            auto scan = [&](const auto& column, auto target) {
+                auto options =
+                    ScanOptions::ForData(window_start,
+                                         target,
+                                         pin_policy,
+                                         prefetch_group_.has_value());
+                options.prefetch_group = prefetch_group_.value_or(0);
+                return column->Scan(op_ctx_, options);
+            };
+            auto left_cursor = scan(left_data_column_, DataTargetType<T>());
+            auto right_cursor = scan(right_data_column_, DataTargetType<U>());
             if (left_cursor == nullptr || right_cursor == nullptr) {
                 left_data_column_.reset();
                 right_data_column_.reset();
@@ -943,6 +958,7 @@ class PhyCompareFilterExpr : public Expr {
     // Growing and remaining legacy operations alone use Chunk compatibility.
     const segcore::SegmentChunkReader segment_chunk_reader_;
     int64_t batch_size_;
+    std::optional<uint64_t> prefetch_group_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;
     ValueLookupSource left_value_lookup_;
     ValueLookupSource right_value_lookup_;

@@ -169,7 +169,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     auto input = context.get_offset_input();
     // Lazy offset readers must bind their mode before selecting an index.
     // A prefetch worker may read this plain bool, so join it before writing.
-    if (input != nullptr && !prefetch_future_.has_value()) {
+    if (input != nullptr && !prefetch_task_.IsActive()) {
         SetHasOffsetInput(true);
     }
     WaitPrefetch();
@@ -801,7 +801,10 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
                                      ChunkedColumnInterface::OffsetView::From(
                                          offsets.data(), offsets.size()),
                                      DataTargetType<milvus::ArrayView>(),
-                                     nullptr});
+                                     nullptr,
+                                     TakePinPolicy::CurrentCell,
+                                     nullptr,
+                                     PrefetchGroup()});
                 AssertInfo(take != nullptr && take->Size() == offsets.size(),
                            "ARRAY equality requires one value per candidate");
                 const auto items = take->template Access<milvus::ArrayView>();
@@ -1275,22 +1278,23 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                      JsonNumberMatchesOp(*comparison, op_type);
                         }
                     };
-                    index->ExecutorForShreddingData<ColType>(op_ctx_,
-                                                             target_field,
-                                                             executor,
-                                                             nullptr,
-                                                             target_res_view,
-                                                             target_valid_view);
+                    index->ScanShreddingData<ColType>(PrefetchGroup(),
+                                                      op_ctx_,
+                                                      target_field,
+                                                      executor,
+                                                      nullptr,
+                                                      target_res_view,
+                                                      target_valid_view);
                 } else {
                     ShreddingExecutor<ColType, ValType> executor(
                         op_type, pointer, val);
-                    index->ExecutorForShreddingData<ColType>(
-                        op_ctx_,
-                        target_field,
-                        std::move(executor),
-                        nullptr,
-                        target_res_view,
-                        target_valid_view);
+                    index->ScanShreddingData<ColType>(PrefetchGroup(),
+                                                      op_ctx_,
+                                                      target_field,
+                                                      std::move(executor),
+                                                      nullptr,
+                                                      target_res_view,
+                                                      target_valid_view);
                 }
                 res_view.inplace_or_with_count(target_res_view, active_count_);
                 valid_res_view.inplace_or_with_count(target_valid_view,
@@ -1340,7 +1344,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                     TargetBitmap target_valid(active_count_, true);
                     TargetBitmapView target_valid_view(target_valid);
                     ShreddingArrayBsonExecutor executor(op_type, pointer, val);
-                    index->ExecutorForShreddingData<std::string_view>(
+                    index->ScanShreddingData<std::string_view>(
+                        PrefetchGroup(),
                         op_ctx_,
                         target_field,
                         executor,
@@ -2786,7 +2791,7 @@ PhyUnaryRangeFilterExpr::ExecNgramMatch(EvalCtx& context) {
 }
 
 void
-PhyUnaryRangeFilterExpr::PrefetchRawData() {
+PhyUnaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
     auto datatype = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         datatype = expr_->column_.element_type_;
@@ -2794,50 +2799,50 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
 
     switch (datatype) {
         case DataType::BOOL:
-            PrefetchRawData<bool>();
+            PrefetchRawData<bool>(ctx);
             break;
         case DataType::INT8:
-            PrefetchRawData<int8_t>();
+            PrefetchRawData<int8_t>(ctx);
             break;
         case DataType::INT16:
-            PrefetchRawData<int16_t>();
+            PrefetchRawData<int16_t>(ctx);
             break;
         case DataType::INT32:
-            PrefetchRawData<int32_t>();
+            PrefetchRawData<int32_t>(ctx);
             break;
         case DataType::INT64:
-            PrefetchRawData<int64_t>();
+            PrefetchRawData<int64_t>(ctx);
             break;
         case DataType::TIMESTAMPTZ:
-            PrefetchRawData<int64_t>();
+            PrefetchRawData<int64_t>(ctx);
             break;
         case DataType::FLOAT:
-            PrefetchRawData<float>();
+            PrefetchRawData<float>(ctx);
             break;
         case DataType::DOUBLE:
-            PrefetchRawData<double>();
+            PrefetchRawData<double>(ctx);
             break;
         case DataType::VARCHAR:
             if (segment_->type() == SegmentType::Growing &&
                 !storage::MmapManager::GetInstance()
                      .GetMmapConfig()
                      .growing_enable_mmap) {
-                PrefetchRawData<std::string>();
+                PrefetchRawData<std::string>(ctx);
             } else {
-                PrefetchRawData<std::string_view>();
+                PrefetchRawData<std::string_view>(ctx);
             }
             break;
         default:
-            SegmentExpr::PrefetchRawData(expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData(ctx, expr_->column_.field_id_);
             break;
     }
 }
 
 template <typename T>
 void
-PhyUnaryRangeFilterExpr::PrefetchRawData() {
+PhyUnaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        SegmentExpr::PrefetchRawData(field_id_);
+        SegmentExpr::PrefetchRawData(ctx, field_id_);
         return;
     }
     using U =
@@ -2852,7 +2857,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
         using ValueType = std::decay_t<decltype(val)>;
         std::vector<int64_t> chunks_may_hit;
         for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; i++) {
-            if (PrefetchExecutor::IsStopped()) {
+            if (PrefetchExecutor::IsStopped(ctx)) {
                 return;
             }
             const bool skip =
@@ -2871,7 +2876,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
             segment_->get_segment_id(),
             field_id_.get(),
             chunks_may_hit.size());
-        segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+        segment_->prefetch_chunks(ctx, field_id_, chunks_may_hit);
     };
 
     H val = GetValueWithCastNumber<H>(expr_->val_);
@@ -2889,7 +2894,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
         // exactly what that path will read: all cells, or none.
         if (query::out_of_range<U>(val)) {
             if (is_nullable_ && !expr_->column_.element_level_) {
-                SegmentExpr::PrefetchRawData(field_id_);
+                SegmentExpr::PrefetchRawData(ctx, field_id_);
             }
             return;
         }

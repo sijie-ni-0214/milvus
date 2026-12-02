@@ -31,6 +31,7 @@
 #include "common/SealedOffsetMapping.h"
 #include "common/bson_view.h"
 #include "mmap/ChunkedColumnScanCommon.h"
+#include "mmap/CellPrefetchWindow.h"
 #include "index/FieldChunkMetricsProvider.h"
 namespace milvus {
 
@@ -159,12 +160,22 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
     virtual PinWrapper<SpanBase>
     Span(milvus::OpContext* op_ctx, int64_t chunk_id) const = 0;
 
+    // Required warmup uses ordinary cache admission. Query hints may skip
+    // admission where the column supports speculative loading.
     virtual void
     PrefetchChunks(milvus::OpContext* op_ctx,
-                   const std::vector<int64_t>& chunk_ids) const = 0;
+                   const std::vector<int64_t>& chunk_ids,
+                   bool speculative = false) const = 0;
 
     virtual bool
     CellsLoaded(const int64_t* offsets, int64_t count) const = 0;
+
+    // Non-blocking, zero-IO check for whether every cell of this column is
+    // already loaded in local cache. Conservative default returns false.
+    virtual bool
+    AllCellsCached() const {
+        return false;
+    }
 
     virtual PinWrapper<std::pair<std::vector<std::string_view>, ValidityView>>
     StringViews(milvus::OpContext* op_ctx,
@@ -221,6 +232,11 @@ class ChunkedColumnInterface : public FieldChunkMetricsProvider {
 
     virtual PinWrapper<Chunk*>
     GetChunk(milvus::OpContext* op_ctx, int64_t chunk_id) const = 0;
+
+    virtual detail::CellPrefetchSource
+    MakeCellPrefetchSource(OpContext*) const {
+        return {};
+    }
 
     virtual std::vector<PinWrapper<Chunk*>>
     GetAllChunks(milvus::OpContext* op_ctx) const = 0;

@@ -24,6 +24,7 @@
 #include "exec/operator/VectorSearchNode.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 
 namespace milvus::exec {
 namespace {
@@ -99,8 +100,12 @@ TEST(VectorSearchNodeTest, DriverStopsRunningPrefetchBeforeJoining) {
         IsFinished() override {
             return true;
         }
+        bool
+        HasParallelPrefetch() const override {
+            return true;
+        }
         void
-        WaitPrefetch() override {
+        DrainPrefetch() override {
             finish.set_value();
             if (pending) {
                 std::move(*pending).get();
@@ -116,11 +121,11 @@ TEST(VectorSearchNodeTest, DriverStopsRunningPrefetchBeforeJoining) {
     auto field = schema->AddDebugField(
         "vec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
     schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
-    auto segment = segcore::CreateGrowingSegment(schema, empty_index_meta);
+    auto segment = segcore::CreateSealedSegment(schema);
     folly::CancellationSource request;
     OpContext op_ctx(request.getToken());
     auto ctx = std::make_shared<QueryContext>(
-        "driver_stop", segment.get(), 0, MAX_TIMESTAMP);
+        "driver_stop", segment.get(), 1, MAX_TIMESTAMP);
     ctx->set_op_context(&op_ctx);
     SearchInfo info{};
     info.field_id_ = field;

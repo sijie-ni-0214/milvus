@@ -2834,20 +2834,13 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
             return prefetch_count_;
         }
 
-        size_t
-        prefetch_start_chunk() const {
-            return prefetch_start_chunk_;
-        }
-
      private:
         void
-        PrefetchRawData() override {
-            prefetch_start_chunk_ = RawDataPrefetchStartChunk();
+        PrefetchRawData(OpContext*) override {
             ++prefetch_count_;
         }
 
         int prefetch_count_{0};
-        size_t prefetch_start_chunk_{0};
     };
 
     auto assert_leaf_batches_to_eof = [&](bool expect_nested_index) {
@@ -2898,14 +2891,8 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
             ASSERT_NE(column_result, nullptr);
             EXPECT_EQ(column_result->size(), expected_size);
         }
-        EXPECT_EQ(physical->prefetch_count(), expect_nested_index ? 0 : 1);
-        if (!expect_nested_index) {
-            const auto [target_chunk, _] =
-                internal_segment->get_chunk_by_offset(int_array_fid,
-                                                      kTargetRow);
-            EXPECT_EQ(physical->prefetch_start_chunk(), target_chunk);
-        }
-
+        // A raw column owns its cell window. Growing and indexed paths need no raw hint.
+        EXPECT_EQ(physical->prefetch_count(), 0);
         physical->Eval(eval_context, result);
         EXPECT_EQ(result, nullptr);
 
@@ -2926,7 +2913,7 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
                 std::dynamic_pointer_cast<ColumnVector>(result);
             ASSERT_NE(offset_column, nullptr);
             EXPECT_EQ(offset_column->size(), element_offsets.size());
-            EXPECT_EQ(deferred_offset_physical->prefetch_count(), 1);
+            EXPECT_EQ(deferred_offset_physical->prefetch_count(), 0);
 
             auto iterative_offset_physical = make_physical(
                 "IterativeOffsetCountingPrefetchUnaryExpr", kRowCount);
@@ -2980,8 +2967,7 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
         skipped_column = std::dynamic_pointer_cast<ColumnVector>(result);
         ASSERT_NE(skipped_column, nullptr);
         EXPECT_EQ(skipped_column->size(), 2);
-        EXPECT_EQ(skipped_batch_physical->prefetch_count(),
-                  expect_nested_index ? 0 : 1);
+        EXPECT_EQ(skipped_batch_physical->prefetch_count(), 0);
         skipped_batch_physical->Eval(skipped_eval_context, result);
         EXPECT_EQ(result, nullptr);
     };

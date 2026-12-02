@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +36,11 @@ struct PlanOptions {
     // every copy of the options (query contexts, compiled expressions) so all
     // segments of the request record into one set.
     std::shared_ptr<FeatureRecorder> feature_recorder;
+    // One native plan is shared by the segment calls of a Search or Query.
+    uint64_t prefetch_group = [] {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }();
 };
 
 // Base of all Nodes

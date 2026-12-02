@@ -173,6 +173,16 @@ class Operator : public std::enable_shared_from_this<Operator> {
     PrefetchAsync(const milvus::PrefetchExecutor& prefetch_pool) {
     }
 
+    virtual bool
+    HasParallelPrefetch() const {
+        return false;
+    }
+
+    // Release outstanding speculative work without initializing an unused input.
+    virtual void
+    DrainPrefetch() {
+    }
+
     virtual void
     WaitPrefetch() {
     }

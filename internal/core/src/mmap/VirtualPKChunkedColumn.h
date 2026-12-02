@@ -107,8 +107,14 @@ class VirtualPKChunkedColumn : public ChunkedColumnInterface {
 
     void
     PrefetchChunks(milvus::OpContext* op_ctx,
-                   const std::vector<int64_t>& chunk_ids) const override {
+                   const std::vector<int64_t>& chunk_ids,
+                   bool = false) const override {
         // No-op - no data to prefetch
+    }
+
+    bool
+    AllCellsCached() const override {
+        return true;
     }
 
     bool

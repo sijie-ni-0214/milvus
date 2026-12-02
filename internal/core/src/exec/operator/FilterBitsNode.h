@@ -80,8 +80,15 @@ class PhyFilterBitsNode : public Operator {
     }
 
     void
-    PrefetchAsync(const milvus::PrefetchExecutor& prefetch_pool) override {
-        exprs_->PrefetchAsync(prefetch_pool);
+    PrefetchAsync(const milvus::PrefetchExecutor& pool) override;
+
+    bool
+    HasParallelPrefetch() const override {
+        return exprs_->HasParallelPrefetch();
+    }
+    void
+    DrainPrefetch() override {
+        exprs_->DrainPrefetch();
     }
 
     void

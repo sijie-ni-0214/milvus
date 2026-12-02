@@ -13,8 +13,9 @@ cancellation). It has 20 explicit finite buckets from 1 microsecond to 600 secon
 plus the implicit `+Inf` bucket. `_count` also counts completed stage attempts.
 
 `internal_core_query_stage_inflight{stage}` tracks active scoped timers, including
-blocked work. Prefetch/storage-batch queue stages are observed after dequeue;
-the Load worker queue stages are observed at worker completion. They do not
+blocked work. Vector prefetch records queue time when a worker or the consumer
+starts the read. Storage batches record it after dequeue. The Load worker queue
+stages are observed at worker completion. They do not
 track queue depth with this gauge. Use the existing executor/pool queue metrics
 for queue depth. The 30 stage values expose up to 60 histograms and 30 gauges,
 for a maximum of 1410 time series per process. Labels contain no collection, segment,
@@ -28,9 +29,9 @@ first use, with no label-map construction on the observation hot path.
 | `search_execute` | Per executed native segment search, including operators, their initialization and prefetch waits. Inaccessible-field empty results skip this stage. |
 | `json_stats_prefetch_metadata` | Resolve the stats layout needed by one JSON predicate on a sealed segment. |
 | `json_stats_prefetch_columns` | Warm the projected cells required by that predicate and, for a shared-data fallback, its BSON posting index. Concurrent predicates can share in-flight reads. |
-| `vector_prefetch_queue`, `mvcc_prefetch_queue` | Per prefetch body that starts: submission to worker entry. A driver that retracts queued work before the body starts produces no queue or run sample. |
-| `vector_prefetch_run`, `mvcc_prefetch_run` | Per worker invocation of vector/timestamp prefetch. Includes any cold reader initialization and cache loading performed by the call. |
-| `vector_prefetch_wait`, `mvcc_prefetch_wait` | Per valid prefetch future: blocking `get()` on the consumer, including cleanup waiting. The future is consumed once, so repeated `WaitPrefetch` calls do not duplicate observations. This overlaps background prefetch execution. |
+| `vector_prefetch_queue` | Time from submission until a worker or the consumer starts the vector warm read. Cancelling queued work produces no sample. |
+| `vector_prefetch_run` | Time spent warming the vector reader or raw column, including cold storage reads. |
+| `vector_prefetch_wait` | Time the consumer spends completing a submitted warm read or draining it during cleanup. A task contributes one sample. |
 | `field_prefetch_prepare` | Per whole-field prefetch with a column: `num_chunks()` and chunk-ID construction. Includes lazy proxy/column-group synchronization and first materialization. |
 | `field_prefetch_load` | Per whole-field prefetch: the complete `PrefetchChunks` call. Includes cache admission, existing-load waits, data I/O, conversion and cell publication; warm-cache calls are also counted. |
 | `manifest_reader_open` | Per attempted lazy V3 column-group construction: opening the chunk reader (synchronous `get_chunk_reader()` with its status check, or `OpenChunkReadersAsync` when async loading is enabled). Includes metadata-cache lookup, cold footer reads and format-reader initialization. |
@@ -53,6 +54,8 @@ executor internals bypass the legacy `LoadCellBatchesAsync`/`get_chunks` path, s
 `load_batch_budget_wait`, `load_batch_queue`, and `manifest_read_batch` describe
 only calls that enter those legacy functions. Missing samples from those three
 stages do not mean async reads had no I/O or waiting.
+
+The reserved `mvcc_prefetch_queue`, `mvcc_prefetch_run` and `mvcc_prefetch_wait` stages no longer collect samples. Sealed MVCC reads timestamps already held by the segment.
 
 The new native family is exported through the existing core registry,
 `GetCoreMetrics()` and Go `CRegistry`; existing metric names/label sets are retained.
@@ -134,7 +137,8 @@ the stage metrics described above.
   `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp`,
   `internal/core/src/mmap/ChunkedColumnGroup.h`.
 - Prefetch worker and consumer boundaries:
-  `internal/core/src/exec/operator/{VectorSearchNode,MvccNode}.h`.
+  `internal/core/src/exec/operator/VectorSearchNode.cpp` and
+  `internal/core/src/exec/PrefetchTask.cpp`.
 - Batch budget/queue/read and chunk construction:
   `internal/core/src/segcore/memory_planner.cpp`,
   `internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.cpp`.

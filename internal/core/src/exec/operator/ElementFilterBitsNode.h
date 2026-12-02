@@ -76,6 +76,15 @@ class PhyElementFilterBitsNode : public Operator {
         element_exprs_->PrefetchAsync(prefetch_pool);
     }
 
+    bool
+    HasParallelPrefetch() const override {
+        return element_exprs_->HasParallelPrefetch();
+    }
+    void
+    DrainPrefetch() override {
+        element_exprs_->DrainPrefetch();
+    }
+
     void
     WaitPrefetch() override {
         element_exprs_->WaitPrefetch(PrefetchWait::Cleanup);
