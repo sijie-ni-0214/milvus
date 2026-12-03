@@ -23,6 +23,7 @@
 #include <thread>
 #include <utility>
 
+#include "common/SigprofGuard.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
 #include "log/Log.h"
 
@@ -112,7 +113,7 @@ LocalFileIOPool::Configure(const int worker_count) {
             auto new_executor = std::make_shared<Executor>(
                 effective_worker_count,
                 Executor::makeDefaultPriorityQueue(2),
-                std::make_shared<folly::NamedThreadFactory>("MILVUS_LF_IO_"));
+                MakeSigprofBlockedThreadFactory("MILVUS_LF_IO_"));
             executor_ = std::move(new_executor);
         } else {
             executor_to_resize = executor_;

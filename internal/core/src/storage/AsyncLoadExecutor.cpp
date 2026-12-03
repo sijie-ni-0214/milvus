@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "common/SigprofGuard.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/ExecutorWithPriority.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
@@ -38,10 +39,11 @@ MakeAsyncLoadThreadFactory() {
     auto factory =
         std::make_shared<folly::NamedThreadFactory>("MILVUS_ASYNC_LOAD_");
 #ifdef __linux__
-    return std::make_shared<folly::PriorityThreadFactory>(std::move(factory),
-                                                          /* nice */ 19);
+    return milvus::WithSigprofBlocked(
+        std::make_shared<folly::PriorityThreadFactory>(std::move(factory),
+                                                       /* nice */ 19));
 #else
-    return factory;
+    return milvus::WithSigprofBlocked(std::move(factory));
 #endif
 }
 

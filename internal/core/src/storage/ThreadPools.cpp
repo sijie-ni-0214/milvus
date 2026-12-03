@@ -23,6 +23,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/SigprofGuard.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
@@ -238,7 +239,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     ExecutorPtr pool(
         new folly::CPUThreadPoolExecutor(
             std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1},
-            std::make_shared<folly::NamedThreadFactory>(name)),
+            MakeSigprofBlockedThreadFactory(name)),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);
