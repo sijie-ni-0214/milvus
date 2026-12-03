@@ -22,6 +22,7 @@
 #include <exception>
 #include <utility>
 
+#include "common/SigprofGuard.h"
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
 #include "log/Log.h"
 
@@ -73,7 +74,7 @@ LocalFileIOPool::Configure(const int worker_count) {
             auto new_executor = MakeLoadPriorityExecutor(
                 {static_cast<size_t>(effective_worker_count),
                  static_cast<size_t>(effective_worker_count)},
-                std::make_shared<folly::NamedThreadFactory>("SEGC_IO_"));
+                MakeSigprofBlockedThreadFactory("SEGC_IO_"));
             executor_ = std::shared_ptr<Executor>(std::move(new_executor));
         } else {
             executor_to_resize = executor_;
