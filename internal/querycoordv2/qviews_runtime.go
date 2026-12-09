@@ -21,11 +21,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/blang/semver/v4"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
 	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
@@ -145,10 +147,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	}
 
 	if deps.queryNodeClient == nil {
-		deps.queryNodeClient = deps.queryNodeManager
-	}
-	if deps.queryNodeClient == nil {
-		return nil, merr.WrapErrServiceInternalMsg("querynode client is nil")
+		return nil, merr.WrapErrServiceInternalMsg("querynode state publisher is nil")
 	}
 	if deps.streamingNodeViewSyncClient == nil && deps.streamingNodeHandler != nil {
 		deps.streamingNodeViewSyncClient = deps.streamingNodeHandler.QueryViewSyncClient()
@@ -161,10 +160,6 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		if deps.streamingNodeViewSyncClient == nil {
 			return nil, merr.WrapErrServiceInternalMsg("streamingnode query view sync client is nil")
 		}
-		deps.viewSyncClient = syncer.NewDefaultViewSyncClient(
-			deps.queryNodeManager,
-			deps.streamingNodeViewSyncClient,
-		)
 	}
 
 	loadConfigStore, err := loadmgr.RecoverLoadConfigStore(ctx, deps.loadConfigDependencies)
@@ -174,6 +169,9 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	nodePublisher, err := nodeview.NewQueryNodePublisher(ctx, deps.queryNodeClient, deps.resourceGroupManager)
 	if err != nil {
 		return nil, err
+	}
+	if deps.viewSyncClient == nil {
+		deps.viewSyncClient = syncer.NewDefaultViewSyncClient(deps.queryNodeManager, deps.streamingNodeViewSyncClient, nodePublisher)
 	}
 	feedback := viewfeedback.New(loadConfigStore, deps.dataViewProvider)
 	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient, feedback, deps.pchannels)
@@ -333,6 +331,7 @@ func newDefaultQViewsRuntimeDependencies(
 	metaKV kv.MetaKv,
 	queryViewCatalog queryview.QueryViewCatalog,
 	etcdCli *clientv3.Client,
+	nodeMgr *session.NodeManager,
 	resourceGroupManager nodeview.ResourceGroupStatePublisher,
 	mixCoord types.MixCoord,
 ) qviewsRuntimeDependencies {
@@ -379,7 +378,7 @@ func newDefaultQViewsRuntimeDependencies(
 			return coll.GetVirtualChannelNames(), nil
 		},
 		queryViewCatalog:            queryViewCatalog,
-		queryNodeClient:             queryNodeManager,
+		queryNodeClient:             queryNodeTopologySource{nodes: nodeMgr},
 		resourceGroupManager:        resourceGroupManager,
 		dataViewProvider:            dataViewProvider,
 		queryNodeManager:            queryNodeManager,
@@ -388,6 +387,32 @@ func newDefaultQViewsRuntimeDependencies(
 		streamingNodeViewSyncClient: streamingNodeHandler.QueryViewSyncClient(),
 	}
 	return deps
+}
+
+var supportsQueryViewSession = semver.MustParseRange(qnmanager.QueryNodeSessionVersionRange)
+
+// queryNodeTopologySource publishes the node state QueryCoord commits before
+// updating resource groups. The RPC client keeps its own endpoint discovery.
+type queryNodeTopologySource struct {
+	nodes *session.NodeManager
+}
+
+func (s queryNodeTopologySource) RegisterQueryNodeListener(ctx context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.nodes.RegisterNodeListener(func(id int64, node *session.NodeInfo) {
+		if node == nil || !supportsQueryViewSession(node.Version()) || !qnmanager.IsQueryableQueryNodeLabels(node.Labels()) {
+			listener(id, nil)
+			return
+		}
+		listener(id, &qnmanager.NodeInfo{
+			ServerID:     id,
+			Address:      node.Addr(),
+			Stopping:     node.IsStoppingState(),
+			ServerLabels: node.Labels(),
+		})
+	}), nil
 }
 
 type dataViewProviderSource interface {

@@ -12,42 +12,39 @@ import (
 
 var _ ViewSyncClient = (*DefaultViewSyncClient)(nil)
 
-// DefaultViewSyncClient combines QueryNode service discovery and pchannel-level
-// StreamingNode handler discovery for ReliableSyncer.
+type queryNodeLiveness interface {
+	IsQueryNodeAlive(id int64) bool
+	RegisterNodeChangedNotifier(notifier func())
+}
+
+// DefaultViewSyncClient uses QueryCoord node state for liveness and opens
+// streams through the QueryNode and StreamingNode RPC clients.
 type DefaultViewSyncClient struct {
 	queryNodes     qnmanager.ManagerClient
 	streamingNodes snhandler.QueryViewSyncClient
+	nodeLiveness   queryNodeLiveness
 }
 
 func NewDefaultViewSyncClient(
 	queryNodes qnmanager.ManagerClient,
 	streamingNodes snhandler.QueryViewSyncClient,
+	nodeLiveness queryNodeLiveness,
 ) *DefaultViewSyncClient {
 	return &DefaultViewSyncClient{
 		queryNodes:     queryNodes,
 		streamingNodes: streamingNodes,
+		nodeLiveness:   nodeLiveness,
 	}
 }
 
 func (c *DefaultViewSyncClient) RegisterNodeChangedNotifier(notifier func()) {
-	if c.queryNodes == nil {
-		return
-	}
-	c.queryNodes.RegisterNodeChangedNotifier(notifier)
+	c.nodeLiveness.RegisterNodeChangedNotifier(notifier)
 }
 
-func (c *DefaultViewSyncClient) IsNodeAlive(ctx context.Context, node qviews.WorkNode) bool {
+func (c *DefaultViewSyncClient) IsNodeAlive(_ context.Context, node qviews.WorkNode) bool {
 	switch n := node.(type) {
 	case qviews.QueryNode:
-		if c.queryNodes == nil {
-			return false
-		}
-		nodes, err := c.queryNodes.GetAllQueryNodes(ctx)
-		if err != nil {
-			return false
-		}
-		_, ok := nodes[n.ID]
-		return ok
+		return c.nodeLiveness.IsQueryNodeAlive(n.ID)
 	case qviews.StreamingNode:
 		return true
 	default:

@@ -53,13 +53,16 @@ type NodeInfo struct {
 	ServerLabels map[string]string
 }
 
+// QueryNodeSessionVersionRange is the supported QueryView worker version range.
+const QueryNodeSessionVersionRange = ">=2.6.0-dev"
+
 // NewManagerClient creates a new QueryNode manager client using etcd session discovery.
 func NewManagerClient(etcdCli *clientv3.Client) ManagerClient {
 	role := sessionutil.GetSessionPrefixByRole(typeutil.QueryNodeRole)
 	rb := resolver.NewSessionBuilder(
 		etcdCli,
 		discoverer.OptSDPrefix(role),
-		discoverer.OptSDVersionRange(">=2.6.0-dev"),
+		discoverer.OptSDVersionRange(QueryNodeSessionVersionRange),
 		discoverer.OptSDSessionFilter(isQueryableQueryNodeSession),
 	)
 	dialTimeout := paramtable.Get().QueryNodeGrpcClientCfg.DialTimeout.GetAsDuration(time.Millisecond)
@@ -82,13 +85,14 @@ func NewManagerClient(etcdCli *clientv3.Client) ManagerClient {
 }
 
 func isQueryableQueryNodeSession(session *sessionutil.SessionRaw) bool {
-	if session == nil {
-		return false
-	}
+	return session != nil && IsQueryableQueryNodeLabels(session.GetServerLabel())
+}
+
+// IsQueryableQueryNodeLabels applies the QueryView eligibility rules for node labels.
+func IsQueryableQueryNodeLabels(labels map[string]string) bool {
 	if paramtable.Get().QueryCoordCfg.EnableSQNServeSegments.GetAsBool() {
 		return true
 	}
-	labels := session.GetServerLabel()
 	return labels[sessionutil.LabelStreamingNodeEmbeddedQueryNode] != "1" &&
 		labels[sessionutil.LegacyLabelStreamingNodeEmbeddedQueryNode] != "1"
 }

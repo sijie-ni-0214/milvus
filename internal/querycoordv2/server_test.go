@@ -26,10 +26,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blang/semver/v4"
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/tikv/client-go/v2/txnkv"
 
@@ -50,6 +52,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -204,7 +209,8 @@ func (suite *ServerSuite) TestRecover() {
 	downNode.Stopping()
 
 	suite.server, err = suite.newQueryCoord()
-	suite.NoError(err)
+	suite.Require().NoError(err)
+	suite.True(suite.server.qviewsRuntime.nodePublisher.IsQueryNodeAlive(suite.nodes[1].ID))
 	suite.hackServer()
 	err = suite.server.Start()
 	suite.NoError(err)
@@ -1670,6 +1676,101 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 	})
 	assert.Equal(t, 0, downCalls)
 	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20))
+}
+
+func TestQueryViewNodeStatePrecedesResourceGroupRemoval(t *testing.T) {
+	const nodeID = int64(10)
+	for _, tc := range []struct {
+		name     string
+		alive    bool
+		stopping bool
+		remove   func(*testing.T, *Server, *sessionutil.Session)
+	}{
+		{name: "session deletion", remove: func(t *testing.T, server *Server, sess *sessionutil.Session) {
+			server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionDelEvent, Session: sess})
+		}},
+		{name: "session missing on rewatch", remove: func(t *testing.T, server *Server, sess *sessionutil.Session) {
+			require.NoError(t, server.rewatchNodes(nil))
+		}},
+		{name: "graceful shutdown", alive: true, stopping: true, remove: func(t *testing.T, server *Server, sess *sessionutil.Session) {
+			sess.Stopping = true
+			server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionUpdateEvent, Session: sess})
+		}},
+		{name: "manual suspend", alive: true, remove: func(t *testing.T, server *Server, sess *sessionutil.Session) {
+			status, err := server.SuspendNode(t.Context(), &querypb.SuspendNodeRequest{NodeID: sess.ServerID})
+			require.NoError(t, err)
+			require.True(t, merr.Ok(status))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := metastoreMocks.NewQueryCoordCatalog(t)
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+			nodeMgr := session.NewNodeManager()
+			rm := meta.NewResourceManager(catalog, nodeMgr)
+			server := &Server{
+				ctx:                 t.Context(),
+				nodeMgr:             nodeMgr,
+				meta:                &meta.Meta{ResourceManager: rm},
+				metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+			}
+			server.UpdateStateCode(commonpb.StateCode_Healthy)
+			sess := createTestSession(nodeID, "localhost:21123", false)
+			sess.Version = semver.MustParse("3.0.8")
+			server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: sess})
+
+			publisher, err := nodeview.NewQueryNodePublisher(t.Context(), queryNodeTopologySource{nodes: nodeMgr}, rm)
+			require.NoError(t, err)
+			t.Cleanup(publisher.Close)
+			balances := cache.New(nil)
+			t.Cleanup(balances.Close)
+			t.Cleanup(publisher.RegisterNodeListener(balances.PublishNode))
+			require.Equal(t, meta.DefaultResourceGroupName, balances.GetNode(nodeID).Info().ResourceGroup)
+
+			var removals int
+			t.Cleanup(rm.RegisterResourceGroupListener(func(name string, members []int64) {
+				if name != meta.DefaultResourceGroupName || len(members) != 0 {
+					return
+				}
+				removals++
+				node := balances.GetNode(nodeID)
+				if tc.alive {
+					require.NotNil(t, node)
+					require.True(t, node.Info().Alive)
+					require.Equal(t, tc.stopping, node.Info().Stopping)
+				} else {
+					require.Nil(t, node, "the balance cache must see the node down before the group removal")
+				}
+			}))
+			tc.remove(t, server, sess)
+			require.Equal(t, 1, removals)
+			if tc.alive {
+				require.Empty(t, balances.GetNode(nodeID).Info().ResourceGroup)
+			}
+		})
+	}
+}
+
+func TestQueryViewRewatchPublishesStoppingNodeAsStopping(t *testing.T) {
+	nodeMgr := session.NewNodeManager()
+	rm := meta.NewResourceManager(nil, nodeMgr)
+	server := &Server{
+		ctx:                 t.Context(),
+		nodeMgr:             nodeMgr,
+		meta:                &meta.Meta{ResourceManager: rm},
+		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+	}
+	publisher, err := nodeview.NewQueryNodePublisher(t.Context(), queryNodeTopologySource{nodes: nodeMgr}, rm)
+	require.NoError(t, err)
+	t.Cleanup(publisher.Close)
+	var published []*api.NodeInfo
+	t.Cleanup(publisher.RegisterNodeListener(func(_ int64, node *api.NodeInfo) {
+		published = append(published, node)
+	}))
+	sess := createTestSession(10, "localhost:21123", true)
+	sess.Version = semver.MustParse("3.0.8")
+	sess.ServerLabels = map[string]string{sessionutil.LabelResourceGroup: "rg1"}
+	require.NoError(t, server.rewatchNodes(map[string]*sessionutil.Session{"querynode-10": sess}))
+	require.Equal(t, []*api.NodeInfo{{NodeID: 10, Alive: true, Stopping: true, ResourceGroup: "rg1"}}, published)
 }
 
 func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {

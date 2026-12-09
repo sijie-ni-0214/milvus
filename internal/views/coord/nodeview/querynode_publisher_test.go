@@ -45,6 +45,8 @@ func TestQueryNodePublisherReplayAndTransitions(t *testing.T) {
 	defer groups.UnPatch()
 	p, err := NewQueryNodePublisher(context.Background(), &fakeQueryNodeClient{}, &fakeResourceGroupManager{})
 	require.NoError(t, err)
+	membershipChanges := 0
+	p.RegisterNodeChangedNotifier(func() { membershipChanges++ })
 	var values []*api.NodeInfo
 	stop := p.RegisterNodeListener(func(id int64, node *api.NodeInfo) { require.Equal(t, int64(1), id); values = append(values, node) })
 	require.Len(t, values, 1)
@@ -64,15 +66,20 @@ func TestQueryNodePublisherReplayAndTransitions(t *testing.T) {
 	require.Equal(t, "rg-b", values[len(values)-1].ResourceGroup)
 	require.False(t, values[0].Stopping)
 	onGroup("rg-b", nil)
-	require.Nil(t, values[len(values)-1])
+	require.Equal(t, &api.NodeInfo{NodeID: 1, Alive: true, Stopping: true}, values[len(values)-1])
+	require.True(t, p.IsQueryNodeAlive(1))
+	require.Zero(t, membershipChanges)
 	onGroup("rg-c", []int64{1})
 	require.NotNil(t, values[len(values)-1])
 	onNode(1, nil)
 	require.Nil(t, values[len(values)-1])
+	require.False(t, p.IsQueryNodeAlive(1))
+	require.Equal(t, 1, membershipChanges)
 	count := len(values)
 	stop()
 	onNode(1, &qnmanager.NodeInfo{ServerID: 1})
 	require.Len(t, values, count)
+	require.Equal(t, 2, membershipChanges)
 	p.Close()
 	require.Equal(t, 2, detached)
 }
@@ -134,5 +141,6 @@ func TestQueryNodePublisherEmbeddedQueryNodeResourceGroup(t *testing.T) {
 
 	p.onStreamingQueryNodes(map[string]typeutil.UniqueSet{"rg-sqn": typeutil.NewUniqueSet(3)})
 	require.Nil(t, values[2])
+	require.True(t, p.IsQueryNodeAlive(2))
 	require.Equal(t, "rg-sqn", values[3].ResourceGroup)
 }

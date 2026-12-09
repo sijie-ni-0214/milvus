@@ -333,11 +333,21 @@ func (s *Server) initQueryCoord() error {
 	// Init load status cache
 	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
 
+	sessions, revision, err := s.session.GetSessions(s.ctx, typeutil.QueryNodeRole)
+	if err != nil {
+		return err
+	}
+	// Restored views can sync during runtime recovery, so seed their node state first.
+	if err := s.rewatchNodes(sessions); err != nil {
+		return err
+	}
 	if err := s.initQViewsRuntime(queryViewCatalog); err != nil {
 		return err
 	}
+	s.wg.Add(1)
+	go s.watchNodes(revision)
 	mlog.Info(s.ctx, "init querycoord done", mlog.FieldNodeID(paramtable.GetNodeID()), mlog.String("Address", s.address))
-	return err
+	return nil
 }
 
 func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) error {
@@ -346,6 +356,7 @@ func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) 
 		s.kv,
 		queryViewCatalog,
 		s.etcdCli,
+		s.nodeMgr,
 		s.meta.ResourceManager,
 		s.mixCoord,
 	)
@@ -424,20 +435,6 @@ func (s *Server) Start() error {
 
 func (s *Server) startQueryCoord() error {
 	mlog.Info(s.ctx, "start querycoord in query view mode")
-	sessions, revision, err := s.session.GetSessions(s.ctx, typeutil.QueryNodeRole)
-	if err != nil {
-		return err
-	}
-
-	mlog.Info(s.ctx, "rewatch nodes for query view mode", mlog.Any("sessions", sessions))
-	err = s.rewatchNodes(sessions)
-	if err != nil {
-		return err
-	}
-
-	s.wg.Add(1)
-	go s.watchNodes(revision)
-
 	s.startServerLoop()
 	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
@@ -733,21 +730,22 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 	for _, nodeSession := range sessionMap {
 		nodeInfo := s.nodeMgr.Get(nodeSession.ServerID)
 		if nodeInfo == nil {
-			s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+			nodeInfo = session.NewNodeInfo(session.ImmutableNodeInfo{
 				NodeID:   nodeSession.GetServerID(),
 				Address:  nodeSession.GetAddress(),
 				Hostname: nodeSession.HostName,
 				Version:  nodeSession.Version,
 				Labels:   nodeSession.GetServerLabel(),
-			}))
+			})
+			if nodeSession.Stopping {
+				nodeInfo.SetState(session.NodeStateStopping)
+			}
+			s.nodeMgr.Add(nodeInfo)
 
-			// call handleNodeUp no matter what state new querynode is in
-			// all component need this op so that stopping balance could work correctly
 			s.handleNodeUp(nodeSession.GetServerID())
 
 			if nodeSession.Stopping {
 				mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(nodeSession.ServerID)
 				s.handleNodeStopping(nodeSession.ServerID)
 			}
 		}

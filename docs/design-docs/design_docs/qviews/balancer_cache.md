@@ -299,10 +299,12 @@ contract. Source owners must implement `QueryNodeStatePublisher` and `ResourceGr
 (or an equivalent synchronous `NodePublisher`) at their commit points;
 `nodeview.QueryNodePublisher` merges these keyed facts and replays them to cache
 subscribers.
-An asynchronous refresh after an unkeyed notification would retain a stale
-cache window. QueryNode discovery waits for its initial resolver state before
-replaying listeners; registration can fail on context cancellation or shutdown.
-ResourceManager publishes membership at its committed in-memory update point.
+QueryCoord's NodeManager replays its current node set and publishes additions,
+stopping transitions, and removals synchronously. QueryCoord applies the initial
+session snapshot before recovering QueryViews and starting Balance. The node
+status change for a stopping or deleted session reaches the cache before
+ResourceManager changes group membership. ResourceManager publishes membership at its committed in-memory
+update point. QueryView RPC routing uses the QueryNode client's session resolver.
 
 ### 5.3 DataView ownership and row statistics
 

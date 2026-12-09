@@ -45,9 +45,10 @@ type Manager interface {
 }
 
 type NodeManager struct {
-	mu        sync.RWMutex
-	nodes     map[int64]*NodeInfo
-	startOnce sync.Once
+	mu           sync.RWMutex
+	nodes        map[int64]*NodeInfo
+	nodeListener func(int64, *NodeInfo)
+	startOnce    sync.Once
 }
 
 func (m *NodeManager) Add(node *NodeInfo) {
@@ -55,20 +56,48 @@ func (m *NodeManager) Add(node *NodeInfo) {
 	defer m.mu.Unlock()
 	m.nodes[node.ID()] = node
 	metrics.QueryCoordNumQueryNodes.WithLabelValues().Set(float64(len(m.nodes)))
+	m.publishNodeLocked(node.ID(), node)
 }
 
 func (m *NodeManager) Remove(nodeID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	_, existed := m.nodes[nodeID]
 	delete(m.nodes, nodeID)
 	metrics.QueryCoordNumQueryNodes.WithLabelValues().Set(float64(len(m.nodes)))
+	if existed {
+		m.publishNodeLocked(nodeID, nil)
+	}
 }
 
 func (m *NodeManager) Stopping(nodeID int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if nodeInfo, ok := m.nodes[nodeID]; ok {
+	if nodeInfo := m.nodes[nodeID]; nodeInfo != nil && !nodeInfo.IsStoppingState() {
 		nodeInfo.SetState(NodeStateStopping)
+		m.publishNodeLocked(nodeID, nodeInfo)
+	}
+}
+
+// RegisterNodeListener installs the QueryView listener and replays node state under the manager lock.
+// A nil node denotes removal. A callback must not re-enter the manager or do I/O.
+func (m *NodeManager) RegisterNodeListener(listener func(int64, *NodeInfo)) func() {
+	m.mu.Lock()
+	m.nodeListener = listener
+	for nodeID, node := range m.nodes {
+		listener(nodeID, node)
+	}
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.nodeListener = nil
+	}
+}
+
+func (m *NodeManager) publishNodeLocked(id int64, node *NodeInfo) {
+	if m.nodeListener != nil {
+		m.nodeListener(id, node)
 	}
 }
 

@@ -58,7 +58,7 @@ func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandle
 }
 
 // notifyNodeChanged coalesces membership-change notifications without blocking
-// the service-discovery watcher that invokes the registered callback.
+// the node publisher that invokes the registered callback.
 func (s *reliableSyncer) notifyNodeChanged() {
 	select {
 	case s.nodeChanged <- struct{}{}:
@@ -133,7 +133,7 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 	}
 	node := views[0].View.WorkNode()
 
-	// IsNodeAlive is a service-discovery cache lookup. Keep it under s.mu so a
+	// IsNodeAlive is a node state lookup. Keep it under s.mu so a
 	// node-change drain cannot run between the alive check, syncer insertion, and
 	// the initial pending enqueue.
 	if !s.client.IsNodeAlive(ctx, node) {

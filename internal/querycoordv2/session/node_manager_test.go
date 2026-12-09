@@ -69,6 +69,26 @@ func (s *NodeManagerSuite) TestNodeOperation() {
 	s.False(s.nodeManager.IsStoppingNode(2))
 }
 
+func (s *NodeManagerSuite) TestNodeListenerReplayAndDetach() {
+	node := NewNodeInfo(ImmutableNodeInfo{NodeID: 1})
+	s.nodeManager.Add(node)
+	var published []*NodeInfo
+	detach := s.nodeManager.RegisterNodeListener(func(id int64, node *NodeInfo) {
+		s.EqualValues(1, id)
+		published = append(published, node)
+	})
+	s.Require().Len(published, 1)
+	s.Same(node, published[0])
+
+	s.nodeManager.Remove(1)
+	s.Require().Len(published, 2)
+	s.Nil(published[1])
+
+	detach()
+	s.nodeManager.Add(node)
+	s.Len(published, 2)
+}
+
 func (s *NodeManagerSuite) TestResourceExhaustion() {
 	nodeID := int64(1)
 	s.nodeManager.Add(NewNodeInfo(ImmutableNodeInfo{NodeID: nodeID}))

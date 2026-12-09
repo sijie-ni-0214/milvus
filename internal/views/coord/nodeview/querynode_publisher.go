@@ -50,6 +50,7 @@ type QueryNodePublisher struct {
 	published    map[int64]*api.NodeInfo
 	listeners    map[uint64]cache.NodeListener
 	nextListener uint64
+	nodeChanged  func()
 	unsubscribe  []func()
 }
 
@@ -90,9 +91,25 @@ func (p *QueryNodePublisher) RegisterNodeListener(listener cache.NodeListener) f
 	return func() { p.mu.Lock(); delete(p.listeners, id); p.mu.Unlock() }
 }
 
+// IsQueryNodeAlive reads the session state independently of group membership.
+func (p *QueryNodePublisher) IsQueryNodeAlive(id int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, alive := p.facts[id]
+	return alive
+}
+
+// RegisterNodeChangedNotifier installs the syncer's non-blocking membership notifier.
+func (p *QueryNodePublisher) RegisterNodeChangedNotifier(notifier func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.nodeChanged = notifier
+}
+
 func (p *QueryNodePublisher) onNode(id int64, info *qnmanager.NodeInfo) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	_, wasAlive := p.facts[id]
 	if info == nil {
 		delete(p.facts, id)
 	} else {
@@ -103,6 +120,9 @@ func (p *QueryNodePublisher) onNode(id int64, info *qnmanager.NodeInfo) {
 		}
 	}
 	p.publishLocked(id)
+	if wasAlive != (info != nil) && p.nodeChanged != nil {
+		p.nodeChanged()
+	}
 }
 
 // watchStreamingQueryNodes keeps the RG of embedded QueryNodes in sync with
@@ -191,7 +211,8 @@ func (p *QueryNodePublisher) publishLocked(id int64) {
 		}
 	}
 	var next *api.NodeInfo
-	if exists && rg != "" {
+	// A Worker QN removed from its group may still serve an Up view.
+	if exists && (!facts.embedded || rg != "") {
 		next = &api.NodeInfo{NodeID: id, Alive: true, Stopping: facts.stopping, ResourceGroup: rg}
 	}
 	old := p.published[id]

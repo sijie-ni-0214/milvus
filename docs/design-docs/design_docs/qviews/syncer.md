@@ -39,7 +39,7 @@
 **ReliableSyncer**: Top-level component that:
 1. Creates SN/PChannel `resumableSyncer` instances from the initial full cluster channel list, even without pending Views. `SyncViews` creates targets added after that snapshot; QN streams are also created on first `SyncViews`.
 2. Watches node changes via `ViewSyncClient` and drains `resumableSyncer` instances for removed nodes.
-3. Detects QueryNode loss via service discovery (not reconnect timeout).
+3. Detects QueryNode loss from QueryCoord's node state.
 
 **resumableSyncer**: Per-node component that owns a `pendingSyncQueryViews` instance. Runs a single `loop()` goroutine that creates a stream, re-pushes all pending views, and runs send/recv loops in parallel. On stream break, reconnects with exponential backoff.
 
@@ -53,7 +53,7 @@ Pairs a query view with its callbacks:
 
 - **View**: The `QueryViewAtWorkNode` to push. Target node determined by `View.WorkNode()`.
 - **OnSyncResponse**: Invoked when the node sends a real response. Returns `true` when the current node-targeted sync is complete and the entry can be removed from pending; returns `false` to keep monitoring.
-- **OnQueryNodeLost**: Invoked when the target QueryNode is declared lost via service discovery. StreamingNode loss is not a per-view QueryView event; SN availability is handled by the channel assignment layer. The entry is removed from pending after draining.
+- **OnQueryNodeLost**: Invoked when QueryCoord's node state no longer contains the target QueryNode. StreamingNode availability is handled by the channel assignment layer. The entry is removed from pending after draining.
 
 ### SyncGroup
 
@@ -66,7 +66,8 @@ Pre-grouped batch: `ViewsByNode map[WorkNodeKey][]SyncView`.
 
 ### ViewSyncClient
 
-Provides service discovery and gRPC stream creation for all work node types. Internally routes to the appropriate backend based on `NodeType`.
+Reads QueryNode liveness from the NodeManager facts published to QueryView and
+opens gRPC streams through the client for each `NodeType`.
 
 - **RegisterNodeChangedNotifier(func())**: Registers a non-blocking membership-change callback.
 - **IsNodeAlive(ctx, node)**: Local cache lookup checking if a node is alive.
@@ -176,7 +177,10 @@ SyncViews(ctx, group):
 
 ### QueryNode Loss Detection
 
-QueryNode loss is determined by **service discovery**, not by reconnect timeout. StreamingNode unavailability is handled by the channel assignment layer and is not delivered as a per-view lost callback.
+QueryNode loss is determined by QueryCoord's NodeManager. The QueryNode RPC
+resolver supplies addresses. If a newly added node's address is pending, its
+views stay queued and the stream uses its normal reconnect backoff. StreamingNode
+unavailability is handled by the channel assignment layer.
 
 A notifier registered through `ViewSyncClient.RegisterNodeChangedNotifier`
 performs a non-blocking send to a capacity-one notification channel when
@@ -186,7 +190,7 @@ coalesced while preserving a follow-up pass when a change arrives during an
 active drain:
 
 ```
-service discovery callback:
+QueryNode membership callback:
     non-blocking enqueue to nodeChanged
 
 node-change worker:
@@ -203,7 +207,7 @@ node-change worker:
 Key design decisions:
 - **SN keepalive**: runtime initialization reads `channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication()).Channels` and passes the snapshot to `NewReliableSyncer`. This includes channels without a current owner. Subsequent `SyncViews` adds new PChannels on demand. Existing SN streams keep resuming across idle periods and assignment gaps; shutdown closes them. QN streams remain lazy and the QN membership notifier handles their removal.
 - **No reconnect timeout**: `resumableSyncer` retries indefinitely with backoff until closed.
-- **Separation of concerns**: Stream reconnection (resumableSyncer) is independent of node liveness (service discovery).
+- **Separation of concerns**: The RPC client resolves addresses and reconnects. QueryCoord's node state determines liveness.
 
 ### Concurrency
 
@@ -263,7 +267,7 @@ Caller                   ReliableSyncer              Node
   │─SyncViews(group)──────►│─pending[key]=sv           │
   │                         │─send(view)───────────────►│
   │                         │                            ╳ node crashes
-  │                         │◄─service discovery: node removed
+  │                         │◄─QueryCoord node state: node removed
   │                         │─Close resumableSyncer
   │                         │─DrainPendingIfNodeLost
   │  OnQueryNodeLost(qn)    │─delete pending[key]
@@ -297,7 +301,7 @@ Caller                   ReliableSyncer
 
 ```
 reliableSyncer
-├── client ViewSyncClient                           // unified service discovery + stream creation
+├── client ViewSyncClient                           // node state + stream creation
 ├── mu sync.Mutex
 ├── resumableSyncers map[WorkNodeKey]*resumableSyncer
 ├── closed bool
