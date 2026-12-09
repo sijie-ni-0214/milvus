@@ -80,13 +80,12 @@ a duplicate and later conflicting broadcasts cannot overtake it. Delayed retries
 hold no worker. Module shutdown cancels an active attempt; scoped scheduler
 shutdown also cancels queued and delayed work without releasing unfinished Owners.
 
-ACK tasks use priority 20. The shared scheduler reserves capacity by cumulative
-priority bands: priorities -20 through -10 at most 50%, all negative priorities
-at most 75%, and nonnegative priorities without an extra limit. Ordinary data
-work uses -5; recovery-tail pressure promotes affected data work to 5. QueryView
-build/ready uses the immutable View priority (default 0), with shared build tasks
-using the maximum pending dependency priority, and release uses 5. See the [scheduler contract](../../../../pkg/util/nodescheduler/README.md)
-for rounding, non-preemption and fairness.
+ACK tasks use priority 20. Ordinary data work uses priority -5. Recovery-tail
+pressure promotes affected data work to priority 5, which is also the Release
+priority. QueryView Build/Ready uses the immutable View priority (default 0),
+and shared builds use the highest priority among pending dependencies. The
+[NodeScheduler worker limits](../../../../pkg/util/nodescheduler/README.md#worker-limits)
+define the cumulative capacity and rounding for each priority band.
 
 The 100ms budget bounds the client-side attempt. The Coordinator currently
 detaches client cancellation after acquiring the broadcaster, so a timed-out
