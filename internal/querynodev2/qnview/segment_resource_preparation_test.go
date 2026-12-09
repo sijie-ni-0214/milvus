@@ -841,6 +841,9 @@ func TestAsyncResourceWindowCoversMetadataAndPlanIO(t *testing.T) {
 		<-fetching
 		second := f.request(2, 1, 1)
 		second.View.Partitions[0].SegmentIds = []int64{1001}
+		// Use the reserved NodeScheduler slot so the second task reaches
+		// the physical preparation window while the first fetch is blocked.
+		second.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: 10}
 		f.manager.Acquire(second)
 		awaitAsyncCondition(t, func() bool {
 			f.manager.mu.Lock()
