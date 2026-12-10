@@ -473,12 +473,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 	}
 }
 
-// Complete compatible reads are published before selecting another operation.
-// Choose the highest-priority eligible binding; periodically use the rotating
-// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
-func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+// Publish compatible reads once both preparation and catch-up are complete.
+func (r *segmentResource) publishReadyLocked() {
+	if r.closing {
+		return
+	}
 	m := r.manager
-	var retryAt time.Time
 	for _, b := range r.bindings {
 		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
 			continue
@@ -501,6 +501,15 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 			r.reportReadyLocked(b)
 		}
 	}
+}
+
+// Complete compatible reads are published before selecting another operation.
+// Choose the highest-priority eligible binding; periodically use the rotating
+// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
+func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+	r.publishReadyLocked()
+	m := r.manager
+	var retryAt time.Time
 	selected := -1
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
@@ -723,6 +732,10 @@ func (r *segmentResource) catchup(base *segmentBase) {
 			}
 			m.mu.Unlock()
 		})
+		// Catch-up can publish an already prepared read without waiting for a worker.
+		m.mu.Lock()
+		r.publishReadyLocked()
+		m.mu.Unlock()
 	}
 }
 
