@@ -69,6 +69,7 @@ func shareReplayRange(guard TransformLogGuard) *typeutil.SharedReference[replayR
 
 type viewResources struct {
 	req              AcquireSegments
+	acquiredAt       time.Time
 	ctx              context.Context
 	cancel           context.CancelFunc
 	dependenciesDone chan struct{}
@@ -98,12 +99,13 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema      int32
+	load        uint64
+	manifest    int64
+	snapshot    *SegmentLoadInfoSnapshot
+	base        *segmentBase
+	read        segments.ReadState
+	availableAt time.Time
 }
 
 type segmentMetadataFetch struct {
@@ -112,16 +114,19 @@ type segmentMetadataFetch struct {
 }
 
 type segmentBase struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	anchor         *preparedSegmentRead
-	operationRefs  int // Query handles and metrics pins that prevent base pruning.
-	segment        TransformSegment
-	snapshot       SegmentLoadInfoSnapshot
-	registration   TransformRegistration
-	caughtUp       bool
-	catchupRunning bool
-	catchupErr     error
+	ctx                context.Context
+	cancel             context.CancelFunc
+	anchor             *preparedSegmentRead
+	operationRefs      int // Query handles and metrics pins that prevent base pruning.
+	segment            TransformSegment
+	snapshot           SegmentLoadInfoSnapshot
+	registration       TransformRegistration
+	caughtUp           bool
+	catchupRunning     bool
+	catchupErr         error
+	loadedAt           time.Time
+	catchupDoneAt      time.Time
+	catchupPublishedAt time.Time
 }
 
 // A resource remains in the registry through Closing. Bindings arriving during
@@ -138,6 +143,7 @@ type segmentResource struct {
 	reads        []*preparedSegmentRead
 	// scheduled covers only running or immediately queued work, never backoff.
 	taskHandle         nodescheduler.TaskHandle
+	scheduleTiming     segmentScheduleTiming
 	prioritySelections int
 	scheduled          bool
 	fetching           *segmentMetadataFetch
@@ -169,7 +175,7 @@ func NewSegmentResourceManager(ctx context.Context, nodeScheduler nodescheduler.
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 	req = cloneAcquireSegments(req)
 	ctx, cancel := context.WithCancel(m.ctx)
-	v := &viewResources{req: req, ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
+	v := &viewResources{req: req, acquiredAt: time.Now(), ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
 	m.mu.Lock()
 	if m.closed || m.views[req.Key] != nil {
 		closed := m.closed
@@ -324,7 +330,10 @@ func (r *segmentResource) wakeLocked() {
 	}
 	if r.scheduled {
 		if handle, ok := r.taskHandle.(nodescheduler.PriorityTaskHandle); ok {
-			handle.SetPriority(r.pendingPriorityLocked())
+			priority := r.pendingPriorityLocked()
+			if handle.SetPriority(priority) {
+				r.scheduleTiming.requestedPriority = priority
+			}
 		}
 		return
 	}
@@ -401,7 +410,9 @@ func (r *segmentResource) needsSnapshotLocked(b *segmentBinding, version int64) 
 
 func (r *segmentResource) submitLocked() {
 	r.scheduled = true
-	r.taskHandle = r.manager.nodeScheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(r.pendingPriorityLocked()))
+	priority := r.pendingPriorityLocked()
+	r.scheduleTiming = segmentScheduleTiming{enqueuedAt: time.Now(), submittedPriority: priority, requestedPriority: priority}
+	r.taskHandle = r.manager.nodeScheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(priority))
 }
 
 type resourceRetry struct {
@@ -462,8 +473,10 @@ func (r *segmentResource) retryAtLocked(at time.Time, waiting *segmentBinding) {
 }
 
 func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
+	workerStartedAt := time.Now()
 	m := r.manager
 	m.mu.Lock()
+	r.scheduleTiming.workerStartedAt = workerStartedAt
 	if r.closing {
 		// Close has already started; a closing resource takes no new work.
 		r.taskHandle = nil
@@ -723,9 +736,7 @@ func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsLoad b
 	}
 	if !b.reported {
 		b.reported = true
-		if cb := b.view.req.OnReady; cb != nil {
-			go cb(map[int64][]int64{b.partitionID: {r.id}})
-		}
+		r.reportReadyLocked(b)
 	}
 	return false
 }
@@ -970,6 +981,7 @@ func (r *segmentResource) catchup(base *segmentBase, replay *typeutil.SharedRefe
 	if err == nil {
 		err = reg.WaitCatchup(base.ctx)
 	}
+	catchupDoneAt := time.Now()
 	m := r.manager
 	if err == nil {
 		// OnFailure can replay a terminal error before returning.
@@ -985,6 +997,8 @@ func (r *segmentResource) catchup(base *segmentBase, replay *typeutil.SharedRefe
 		})
 	}
 	m.mu.Lock()
+	base.catchupDoneAt = catchupDoneAt
+	base.catchupPublishedAt = time.Now()
 	base.registration = reg
 	if err != nil {
 		base.catchupErr = err
