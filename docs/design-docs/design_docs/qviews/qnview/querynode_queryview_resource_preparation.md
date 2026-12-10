@@ -156,9 +156,13 @@ required View-level buffer dependencies before reporting an empty ready set.
 
 ## 5. Reconciliation and scheduling
 
-`Reconcile` is the single decision point for advancing a Segment resource. It
-compares every live binding against resolved dependencies and actual prepared
-capabilities, then selects executable work or publishes completed bindings.
+`Reconcile` selects and executes preparation and retirement work for a Segment
+resource. Readiness publication checks the live bindings under the resource
+lock whenever their dependencies resolve, a compatible read is prepared, or
+Transform catches up. Readiness checks the registration's recorded terminal
+error before binding the read, including errors whose owner notification is
+still pending. The Ready callback runs asynchronously and does not require a
+NodeScheduler slot.
 
 ### 5.1 Inputs and wakeups
 

@@ -65,6 +65,8 @@ func TestTransformApplyFailureIsIsolatedToPhysicalInstance(t *testing.T) {
 				}
 				require.ErrorIs(t, a.WaitTransformVisible(ctx, 60), failure)
 				require.ErrorIs(t, a.WaitCatchup(ctx), failure)
+				require.ErrorIs(t, a.TerminalError(), failure)
+				require.NoError(t, b.TerminalError())
 				for _, tick := range []uint64{0, 50, 60, 100} {
 					require.ErrorIs(t, a.WaitTransformVisible(ctx, tick), failure)
 				}

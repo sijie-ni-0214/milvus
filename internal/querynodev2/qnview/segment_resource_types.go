@@ -33,6 +33,9 @@ type TransformLogGuard interface {
 // TransformRegistration is a live segment registration in the TransformLogBuffer.
 type TransformRegistration interface {
 	WaitCatchup(ctx context.Context) error
+	// TerminalError reads the recorded failure without waiting for catch-up or
+	// for delivery of the failure callback.
+	TerminalError() error
 	// OnFailure installs the owner's terminal-failure callback, including an
 	// already recorded failure. The callback must only schedule reconciliation;
 	// it must not wait for application or unregister the resource inline.

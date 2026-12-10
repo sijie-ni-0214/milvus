@@ -901,6 +901,12 @@ func (r *registration) finish(err error) {
 	}
 }
 
+func (r *registration) TerminalError() error {
+	r.errMu.Lock()
+	defer r.errMu.Unlock()
+	return r.err
+}
+
 func (r *registration) OnFailure(callback func(error)) {
 	r.errMu.Lock()
 	r.onFailure = callback

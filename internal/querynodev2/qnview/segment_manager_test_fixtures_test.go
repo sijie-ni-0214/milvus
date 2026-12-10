@@ -86,6 +86,8 @@ func (r *fakeTransformRegistration) WaitCatchup(ctx context.Context) error {
 	}
 }
 
+func (r *fakeTransformRegistration) TerminalError() error { return r.waitErr }
+
 func (r *fakeTransformRegistration) Unregister() {
 	r.unregistered = true
 }
@@ -231,6 +233,8 @@ func (instantTransformRegistration) WaitCatchup(context.Context) error {
 	return nil
 }
 
+func (instantTransformRegistration) TerminalError() error { return nil }
+
 func (instantTransformRegistration) Unregister() {}
 
 func (instantTransformRegistration) OnFailure(func(error)) {}
@@ -300,6 +304,7 @@ func (g *fakeTransformLogGuard) Prepare(context.Context) (bool, error) { return 
 func (instantTransformGuard) Prepare(context.Context) (bool, error)    { return false, nil }
 
 func (instantTransformRegistration) WaitTransformVisible(context.Context, uint64) error { return nil }
+
 func (r *fakeTransformRegistration) WaitTransformVisible(ctx context.Context, _ uint64) error {
 	return r.WaitCatchup(ctx)
 }

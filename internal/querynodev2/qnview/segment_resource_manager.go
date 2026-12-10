@@ -239,6 +239,7 @@ func (m *SegmentResourceManager) prepareView(v *viewResources) {
 		}
 		v.collection = collection
 		for _, b := range v.bindings {
+			b.resource.publishReadyLocked()
 			b.resource.wakeLocked()
 		}
 		empty := len(v.bindings) == 0
@@ -363,11 +364,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.closeLocked()
 			return nil
 		}
+		r.publishReadyLocked()
 		cursor, selections := r.cursor, r.prioritySelections
 		b, retryAt := r.nextBindingLocked()
 		if b != nil && prepared {
-			// Publish ready reads immediately, but yield further physical work
-			// to the queue tail so one resource cannot monopolize a worker.
+			// Yield further physical work to the queue tail so one resource
+			// cannot monopolize a worker.
 			r.cursor, r.prioritySelections = cursor, selections
 			r.dirty = true
 			b = nil
@@ -469,16 +471,16 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		m.mu.Unlock()
 		m.cleanupView(b.view)
 		m.mu.Lock()
-		// Recheck readiness now; unfinished catch-up has its own wakeup.
+		// Recheck readiness now that the read is available.
 	}
 }
 
-// Complete compatible reads are published before selecting another operation.
-// Choose the highest-priority eligible binding; periodically use the rotating
-// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
-func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+// Publish compatible reads once both preparation and catch-up are complete.
+func (r *segmentResource) publishReadyLocked() {
+	if r.closing {
+		return
+	}
 	m := r.manager
-	var retryAt time.Time
 	for _, b := range r.bindings {
 		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
 			continue
@@ -488,19 +490,53 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 			continue
 		}
 		if b.prepared == nil {
-			for _, read := range r.reads {
-				if readMatchesBinding(read, b) && read.base.caughtUp && read.base.catchupErr == nil {
-					b.prepared = read
-					b.resetRetryLocked()
-					break
-				}
+			read, err := r.findReadyReadLocked(b)
+			if err != nil {
+				go m.failView(b.view, err)
+				continue
 			}
+			if read == nil {
+				continue
+			}
+			b.prepared = read
+			b.resetRetryLocked()
 		}
-		if b.prepared != nil && !b.reported {
+		if !b.reported {
 			b.reported = true
 			r.reportReadyLocked(b)
 		}
 	}
+}
+
+func (r *segmentResource) findReadyReadLocked(b *segmentBinding) (*preparedSegmentRead, error) {
+	var failure error
+	for _, read := range r.reads {
+		if !readMatchesBinding(read, b) {
+			continue
+		}
+		base := read.base
+		if base.catchupErr != nil {
+			failure = base.catchupErr
+			continue
+		}
+		if !base.caughtUp {
+			continue
+		}
+		// The registration records failure before its callback can acquire m.mu.
+		if err := base.registration.TerminalError(); err != nil {
+			failure = err
+			continue
+		}
+		return read, nil
+	}
+	return nil, failure
+}
+
+// Choose the highest-priority eligible binding; periodically use the rotating
+// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
+func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+	m := r.manager
+	var retryAt time.Time
 	selected := -1
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
@@ -512,9 +548,7 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		for _, read := range r.reads {
 			if readMatchesBinding(read, b) {
 				waiting = true
-				if read.base.catchupErr != nil {
-					go m.failView(b.view, read.base.catchupErr)
-				}
+				break
 			}
 		}
 		if waiting {
@@ -707,23 +741,34 @@ func (r *segmentResource) catchup(base *segmentBase) {
 	}
 	catchupDoneAt := time.Now()
 	m := r.manager
-	m.mu.Lock()
-	base.catchupDoneAt = catchupDoneAt
-	base.catchupPublishedAt = time.Now()
-	base.registration, base.catchupErr = reg, err
-	base.caughtUp, base.catchupRunning = err == nil, false
-	r.wakeLocked()
-	m.mu.Unlock()
 	if err == nil {
+		// OnFailure delivers any error already recorded by the registration.
+		// Subscribe before making this base eligible for Ready.
 		reg.OnFailure(func(err error) {
 			m.mu.Lock()
 			if base.ctx.Err() == nil {
 				base.catchupErr = err
-				r.wakeLocked()
+				if !base.catchupRunning {
+					r.wakeLocked()
+				}
 			}
 			m.mu.Unlock()
 		})
 	}
+	m.mu.Lock()
+	base.catchupDoneAt = catchupDoneAt
+	base.catchupPublishedAt = time.Now()
+	base.registration = reg
+	if err != nil {
+		base.catchupErr = err
+	}
+	base.caughtUp, base.catchupRunning = base.catchupErr == nil, false
+	if base.caughtUp {
+		r.publishReadyLocked()
+	}
+	// Reconcile any remaining preparation, failures, and resource retirement.
+	r.wakeLocked()
+	m.mu.Unlock()
 }
 
 // closeLocked closes a resource nothing binds or queries any more. It does not

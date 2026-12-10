@@ -138,21 +138,70 @@ func TestSegmentResourceMetadataFailureLeavesReadyViewsQueryable(t *testing.T) {
 }
 
 func TestSegmentResourceCatchupFailureDoesNotReportReady(t *testing.T) {
-	mockey.PatchConvey("a failed registration cannot acknowledge readiness", t, func() {
-		f := setupResourceTest(t, nil)
-		f.registerMock.UnPatch()
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(nil, merr.WrapErrServiceNotReadyMsg("buffer unavailable")).Build()
-		failed := make(chan struct{}, 1)
-		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
-		f.manager.Acquire(req)
+	for _, stage := range []string{"registration", "after catch-up"} {
+		t.Run(stage, func(t *testing.T) {
+			mockey.PatchConvey("a failed registration cannot acknowledge readiness", t, func() {
+				f := setupResourceTest(t, nil)
+				f.registerMock.UnPatch()
+				failure := merr.WrapErrServiceNotReadyMsg("buffer unavailable")
+				if stage == "registration" {
+					mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(nil, failure).Build()
+				} else {
+					reg := newFakeTransformRegistration()
+					close(reg.waitCh)
+					mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(reg, nil).Build()
+					mockey.Mock((*fakeTransformRegistration).OnFailure).To(func(_ *fakeTransformRegistration, callback func(error)) {
+						callback(failure)
+					}).Build()
+				}
+				failed := make(chan struct{}, 1)
+				req := f.request(1, 1, 1)
+				req.OnUnrecoverable = func() { failed <- struct{}{} }
+				f.manager.Acquire(req)
+				select {
+				case <-failed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("catch-up failure not reported")
+				}
+				require.Empty(t, f.ready)
+				f.drop(t, req)
+			})
+		})
+	}
+}
+
+func TestSegmentResourceChecksRecordedFailureBeforeReady(t *testing.T) {
+	runResourceSchedulingTest(t, "Ready observes a terminal error before the failure callback runs", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		f.caughtUp = false
+		f.wake()
+		f.runNext()
+		require.Len(t, f.r.reads, 1)
+
+		ready, failed := make(chan struct{}, 1), make(chan struct{}, 1)
+		b.view.req.OnReady = func(map[int64][]int64) { ready <- struct{}{} }
+		b.view.req.OnUnrecoverable = func() { failed <- struct{}{} }
+		reg := newFakeTransformRegistration()
+		reg.waitErr = merr.WrapErrServiceNotReadyMsg("recorded Transform failure")
+		close(reg.waitCh)
+
+		f.r.manager.mu.Lock()
+		base := f.r.reads[0].base
+		// Catch-up already succeeded. The terminal error is visible on the
+		// registration while its owner has yet to receive the callback.
+		base.caughtUp, base.registration = true, reg
+		f.r.publishReadyLocked()
+		prepared, reported := b.prepared, b.reported
+		f.r.manager.mu.Unlock()
+
+		require.Nil(t, prepared)
+		require.False(t, reported)
 		select {
 		case <-failed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("catch-up failure not reported")
+		case <-time.After(time.Second):
+			t.Fatal("recorded terminal failure did not invalidate the View")
 		}
-		require.Empty(t, f.ready)
-		f.drop(t, req)
+		require.Empty(t, ready)
 	})
 }
 
