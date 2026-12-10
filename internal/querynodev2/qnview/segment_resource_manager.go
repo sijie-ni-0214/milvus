@@ -55,6 +55,7 @@ type SegmentResourceManager struct {
 
 type viewResources struct {
 	req              AcquireSegments
+	acquiredAt       time.Time
 	ctx              context.Context
 	cancel           context.CancelFunc
 	dependenciesDone chan struct{}
@@ -84,25 +85,29 @@ type segmentBinding struct {
 }
 
 type preparedSegmentRead struct {
-	schema   int32
-	load     uint64
-	manifest int64
-	snapshot *SegmentLoadInfoSnapshot
-	base     *segmentBase
-	read     segments.ReadState
+	schema      int32
+	load        uint64
+	manifest    int64
+	snapshot    *SegmentLoadInfoSnapshot
+	base        *segmentBase
+	read        segments.ReadState
+	availableAt time.Time
 }
 
 type segmentBase struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	anchor         *preparedSegmentRead
-	operationRefs  int // Query handles and metrics pins that prevent base pruning.
-	segment        TransformSegment
-	snapshot       SegmentLoadInfoSnapshot
-	registration   TransformRegistration
-	caughtUp       bool
-	catchupRunning bool
-	catchupErr     error
+	ctx                context.Context
+	cancel             context.CancelFunc
+	anchor             *preparedSegmentRead
+	operationRefs      int // Query handles and metrics pins that prevent base pruning.
+	segment            TransformSegment
+	snapshot           SegmentLoadInfoSnapshot
+	registration       TransformRegistration
+	caughtUp           bool
+	catchupRunning     bool
+	catchupErr         error
+	loadedAt           time.Time
+	catchupDoneAt      time.Time
+	catchupPublishedAt time.Time
 	// Prewarm requests borrow the same resources as queries; no View owns them.
 	warmUses map[*segmentWarmUse]struct{}
 }
@@ -121,6 +126,7 @@ type segmentResource struct {
 	reads        []*preparedSegmentRead
 	// scheduled covers only running or immediately queued work, never backoff.
 	taskHandle         nodescheduler.TaskHandle
+	scheduleTiming     segmentScheduleTiming
 	prioritySelections int
 	scheduled          bool
 	retryTimer         *time.Timer
@@ -140,7 +146,7 @@ func NewSegmentResourceManager(ctx context.Context, scheduler nodescheduler.Sche
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 	req = cloneAcquireSegments(req)
 	ctx, cancel := context.WithCancel(m.ctx)
-	v := &viewResources{req: req, ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
+	v := &viewResources{req: req, acquiredAt: time.Now(), ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
 	m.mu.Lock()
 	if m.closed || m.views[req.Key] != nil {
 		closed := m.closed
@@ -281,7 +287,10 @@ func (r *segmentResource) wakeLocked() {
 	}
 	if r.scheduled {
 		if handle, ok := r.taskHandle.(nodescheduler.PriorityTaskHandle); ok {
-			handle.SetPriority(r.pendingPriorityLocked())
+			priority := r.pendingPriorityLocked()
+			if handle.SetPriority(priority) {
+				r.scheduleTiming.requestedPriority = priority
+			}
 		}
 		return
 	}
@@ -290,7 +299,9 @@ func (r *segmentResource) wakeLocked() {
 
 func (r *segmentResource) submitLocked() {
 	r.scheduled = true
-	r.taskHandle = r.manager.scheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(r.pendingPriorityLocked()))
+	priority := r.pendingPriorityLocked()
+	r.scheduleTiming = segmentScheduleTiming{enqueuedAt: time.Now(), submittedPriority: priority, requestedPriority: priority}
+	r.taskHandle = r.manager.scheduler.Submit(schedulerTaskFunc(func(ctx context.Context) error { return r.reconcile(ctx) }), nodescheduler.WithPriority(priority))
 }
 
 func (r *segmentResource) stopRetryLocked() {
@@ -320,8 +331,10 @@ func (r *segmentResource) retryAtLocked(at time.Time) {
 }
 
 func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
+	workerStartedAt := time.Now()
 	m := r.manager
 	m.mu.Lock()
+	r.scheduleTiming.workerStartedAt = workerStartedAt
 	if r.closing {
 		// Close has already started; a closing resource takes no new work.
 		r.taskHandle = nil
@@ -449,6 +462,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				result.snapshot = &snapshot
 			}
 			b.resetRetryLocked()
+			result.availableAt = time.Now()
 			r.reads = append(r.reads, result)
 		}
 		prepared = true
@@ -484,10 +498,7 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		}
 		if b.prepared != nil && !b.reported {
 			b.reported = true
-			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
-			if cb != nil {
-				go cb(map[int64][]int64{partition: {id}})
-			}
+			r.reportReadyLocked(b)
 		}
 	}
 	selected := -1
@@ -668,7 +679,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		}
 		segment = &transformStartSegment{TransformSegment: segment, startAfter: info.GetTransformStartAfterTimetick()}
 		baseCtx, cancel := context.WithCancel(r.ctx) //nolint:gosec // Ownership transfers to the base; resource closure or base retirement cancels it.
-		base = &segmentBase{segment: segment, snapshot: snapshot, ctx: baseCtx, cancel: cancel}
+		base = &segmentBase{segment: segment, snapshot: snapshot, ctx: baseCtx, cancel: cancel, loadedAt: time.Now()}
 		m.mu.Lock()
 		r.bases = append(r.bases, base)
 		r.operations.Add(1)
@@ -694,8 +705,11 @@ func (r *segmentResource) catchup(base *segmentBase) {
 	if err == nil {
 		err = reg.WaitCatchup(base.ctx)
 	}
+	catchupDoneAt := time.Now()
 	m := r.manager
 	m.mu.Lock()
+	base.catchupDoneAt = catchupDoneAt
+	base.catchupPublishedAt = time.Now()
 	base.registration, base.catchupErr = reg, err
 	base.caughtUp, base.catchupRunning = err == nil, false
 	r.wakeLocked()
