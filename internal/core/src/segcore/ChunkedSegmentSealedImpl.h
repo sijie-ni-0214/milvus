@@ -723,6 +723,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     Prewarm(milvus::OpContext* op_ctx,
             const std::vector<FieldId>& field_ids) const override;
 
+    proto::segcore::SegmentCacheState
+    SnapshotCacheState() const;
+
+    void
+    RestoreCacheState(milvus::OpContext* op_ctx,
+                      const proto::segcore::SegmentCacheState& state) const;
+
     void
     ApplyFieldValidData(milvus::OpContext* op_ctx,
                         FieldId field_id,

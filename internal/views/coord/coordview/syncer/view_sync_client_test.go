@@ -198,13 +198,22 @@ func (c *routedTestViewSyncServiceClient) SyncQueryView(ctx context.Context, opt
 	return c.client.SyncQueryView(contextutil.WithPickServerID(ctx, c.serverID), opts...)
 }
 
+func (c *routedTestViewSyncServiceClient) GetSegmentCacheStates(ctx context.Context, req *viewpb.GetSegmentCacheStatesRequest, opts ...grpc.CallOption) (*viewpb.GetSegmentCacheStatesResponse, error) {
+	return c.client.GetSegmentCacheStates(contextutil.WithPickServerID(ctx, c.serverID), req, opts...)
+}
+
 type testStreamOpener func(context.Context) (viewpb.ViewSyncService_SyncQueryViewClient, error)
 
 func (open testStreamOpener) SyncQueryView(ctx context.Context, _ ...grpc.CallOption) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
 	return open(ctx)
 }
 
+func (testStreamOpener) GetSegmentCacheStates(context.Context, *viewpb.GetSegmentCacheStatesRequest, ...grpc.CallOption) (*viewpb.GetSegmentCacheStatesResponse, error) {
+	panic("unexpected cache-state request from view syncer")
+}
+
 type capturingViewSyncServiceClient struct {
+	viewpb.ViewSyncServiceClient
 	queryCtx context.Context
 	dataCtx  context.Context
 }
