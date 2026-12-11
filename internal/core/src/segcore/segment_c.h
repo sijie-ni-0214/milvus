@@ -153,6 +153,15 @@ AsyncSegmentPrewarm(CSegmentInterface c_segment,
                     const int64_t* field_ids,
                     int64_t field_count);
 
+CStatus
+SnapshotSegmentCacheState(CSegmentInterface c_segment, CProto* result);
+
+CStatus
+RestoreSegmentCacheState(CSegmentInterface c_segment,
+                         const uint8_t* snapshot,
+                         int snapshot_size,
+                         CLoadCancellationSource source);
+
 /**
  * @brief Async reopen segment using Future mechanism with built-in cancellation.
  *
