@@ -18,6 +18,8 @@
 
 #include <chrono>
 #include <future>
+#include <thread>
+#include <utility>
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -26,7 +28,9 @@
 #include "common/EasyAssert.h"
 #include "folly/ScopeGuard.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
+#include "folly/futures/Future.h"
 #include "gtest/gtest.h"
+#include "monitor/Monitor.h"
 
 namespace milvus::storage {
 namespace {
@@ -131,6 +135,58 @@ TEST(AsyncLoadExecutorTest, InvalidSizePreservesConfiguration) {
         EXPECT_THROW(SetAsyncLoadThreadPoolSize(value), milvus::SegcoreError);
         EXPECT_EQ(GetAsyncLoadThreadPoolSize(), previous);
     }
+}
+
+TEST(AsyncLoadExecutorTest, ReportsBusyWorkersAndQueuedTasks) {
+    using namespace milvus::monitor;
+    auto restore = folly::makeGuard([previous = GetAsyncLoadThreadPoolSize()] {
+        SetAsyncLoadThreadPoolSize(previous);
+    });
+    SetAsyncLoadThreadPoolSize(1);
+    auto executor =
+        ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH);
+    auto& active = internal_storage_pool_active_threads_async_load;
+    auto& pending = internal_storage_pool_queue_depth_async_load;
+    auto& queue_wait = internal_storage_pool_queue_duration_seconds_async_load;
+    auto wait_for_counts = [&](int expected_active, int expected_pending) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (active.Value() == expected_active &&
+                pending.Value() == expected_pending) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
+    std::promise<void> started, release;
+    auto gate = release.get_future().share();
+    auto running = folly::via(executor.get(), [&started, gate] {
+                       started.set_value();
+                       gate.wait();
+                   }).semi();
+    auto unblock = folly::makeGuard([&] {
+        release.set_value();
+        running.wait();
+    });
+    ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+
+    const auto before = queue_wait.Collect().histogram;
+    auto queued = folly::via(executor.get(), [] {}).semi();
+    EXPECT_TRUE(wait_for_counts(1, 1));
+    EXPECT_EQ(queue_wait.Collect().histogram.sample_count, before.sample_count);
+
+    unblock.dismiss();
+    release.set_value();
+    std::move(running).get();
+    std::move(queued).get();
+    const auto after = queue_wait.Collect().histogram;
+    EXPECT_EQ(after.sample_count, before.sample_count + 1);
+    EXPECT_GT(after.sample_sum, before.sample_sum);
+    EXPECT_TRUE(wait_for_counts(0, 0));
 }
 
 }  // namespace

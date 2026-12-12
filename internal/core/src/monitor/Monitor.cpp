@@ -445,6 +445,8 @@ std::map<std::string, std::string> middlePoolLabel = {{"priority", "middle"}};
 std::map<std::string, std::string> searchFanoutPoolLabel = {
     {"priority", "search_fanout"}};
 std::map<std::string, std::string> lowPoolLabel = {{"priority", "low"}};
+const std::map<std::string, std::string> asyncLoadPoolLabel = {
+    {"priority", "async_load"}};
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_storage_pool_capacity,
                                "[cpp]storage thread pool max threads");
@@ -475,6 +477,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_search_fanout,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_low,
                         internal_storage_pool_active_threads,
                         lowPoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_async_load,
+                        internal_storage_pool_active_threads,
+                        asyncLoadPoolLabel);
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_storage_pool_idle_threads,
                                "[cpp]storage thread pool idle threads");
@@ -505,6 +510,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_search_fanout,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_low,
                         internal_storage_pool_queue_depth,
                         lowPoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_async_load,
+                        internal_storage_pool_queue_depth,
+                        asyncLoadPoolLabel);
 
 DEFINE_PROMETHEUS_COUNTER_FAMILY(internal_storage_pool_task_submitted_total,
                                  "[cpp]storage thread pool tasks submitted");
@@ -560,6 +568,11 @@ DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
     internal_storage_pool_queue_duration_seconds_low,
     internal_storage_pool_queue_duration_seconds,
     lowPoolLabel,
+    secondsBuckets);
+DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
+    internal_storage_pool_queue_duration_seconds_async_load,
+    internal_storage_pool_queue_duration_seconds,
+    asyncLoadPoolLabel,
     secondsBuckets);
 
 DEFINE_PROMETHEUS_HISTOGRAM_FAMILY(

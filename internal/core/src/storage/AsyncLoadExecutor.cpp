@@ -66,6 +66,8 @@ struct DefaultExecutorState {
     int initial_threads = std::max(
         1, std::min(milvus::CPU_NUM, DEFAULT_THREAD_POOL_MAX_THREADS_SIZE));
     std::unique_ptr<PriorityThreadPoolExecutor> executor;
+    // Stop sampling before destroying the executor.
+    std::unique_ptr<folly::FunctionScheduler> metrics_sampler;
 };
 
 DefaultExecutorState&
@@ -90,8 +92,10 @@ GetDefaultAsyncLoadExecutor() {
     static auto& executor = []() -> PriorityThreadPoolExecutor& {
         auto& state = GetDefaultExecutorState();
         std::lock_guard lock(state.executor_mutex);
-        state.executor =
+        auto pool =
             std::make_unique<PriorityThreadPoolExecutor>(state.initial_threads);
+        state.metrics_sampler = ThreadPools::StartAsyncLoadMetrics(*pool);
+        state.executor = std::move(pool);
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);

@@ -126,6 +126,10 @@ class ThreadPools {
     static int64_t
     GetLoadExecutorWorkers();
 
+    // The returned sampler must be destroyed before the executor.
+    static std::unique_ptr<folly::FunctionScheduler>
+    StartAsyncLoadMetrics(folly::CPUThreadPoolExecutor& executor);
+
     ~ThreadPools() {
         ShutDown();
     }
