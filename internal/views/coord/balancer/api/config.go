@@ -31,6 +31,7 @@ type BalanceNode struct {
 type BalanceConfig struct {
 	ReconcileInterval time.Duration
 	ShardBatchSize    int64
+	PrewarmEnabled    bool
 
 	OptimizationEnabled bool
 	MinScoreGain        float64

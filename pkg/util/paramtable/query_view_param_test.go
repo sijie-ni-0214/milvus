@@ -42,6 +42,7 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, .1, initial)
 	require.Equal(t, .01, mirror)
 	require.Equal(t, time.Minute, p.BalancerReconcileInterval.GetAsDurationByParse())
+	require.False(t, p.BalancerPrewarmEnabled.GetAsBool())
 	require.Equal(t, "queryView.logicalSize.segmentBaseCost", p.LogicalSizeSegmentBaseCost.Key)
 	require.Equal(t, "queryView.balancer.scoring.targetLogicalSizePerNode", p.BalancerTargetLogicalSizePerNode.Key)
 	require.Equal(t, int64(16), p.LogicalSizeSegmentBaseCost.GetAsInt64())
@@ -61,6 +62,7 @@ func TestQueryViewConfiguration(t *testing.T) {
 		"logicalSize.bytesPerUnit":                         "64KB",
 		"logicalSize.segmentBaseCost":                      "16",
 		"balancer.shardBatchSize":                          "100",
+		"balancer.prewarmEnabled":                          "true",
 		"balancer.reconcileInterval":                       "1m",
 		"balancer.optimization.enabled":                    "true",
 		"balancer.optimization.minScoreGain":               "1",
@@ -87,6 +89,7 @@ func TestQueryViewConfiguration(t *testing.T) {
 		}
 	}
 	require.Empty(t, params.GetComponentConfigurations("querycoord", "queryCoord.queryView"))
+	require.True(t, p.BalancerPrewarmEnabled.GetAsBool())
 	require.NoError(t, params.Save(p.BalancerReconcileInterval.Key, "250ms"))
 	require.Equal(t, 250*time.Millisecond, p.BalancerReconcileInterval.GetAsDurationByParse())
 	require.Equal(t, "250ms", params.GetComponentConfigurations("querycoord", "queryviewbalancerreconcileinterval")["queryviewbalancerreconcileinterval"])

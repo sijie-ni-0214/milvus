@@ -35,6 +35,13 @@ func TestAutoBalanceOnlyGatesOptionalOptimization(t *testing.T) {
 	plan = policy.Plan(c, []qviews.ShardID{id})
 	require.Contains(t, plan.Prepares, id)
 	require.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[id])[1000])
+	require.Empty(t, plan.Migrations)
+
+	value.PrewarmEnabled = true
+	c.UpdateBalanceConfig(&value)
+	plan = policy.Plan(c, []qviews.ShardID{id})
+	require.Contains(t, plan.Migrations, id)
+	require.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[id])[1000])
 }
 
 func TestAutoBalanceDisabledStillMaintainsViews(t *testing.T) {

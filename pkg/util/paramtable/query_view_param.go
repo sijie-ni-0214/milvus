@@ -45,6 +45,7 @@ type queryViewConfig struct {
 	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
 	BalancerReconcileInterval              ParamItem `refreshable:"true"`
 	BalancerShardBatchSize                 ParamItem `refreshable:"true"`
+	BalancerPrewarmEnabled                 ParamItem `refreshable:"true"`
 	BalancerOptimizationEnabled            ParamItem `refreshable:"true"`
 	BalancerMinScoreGain                   ParamItem `refreshable:"true"`
 	BalancerTargetLogicalSizePerNode       ParamItem `refreshable:"true"`
@@ -179,6 +180,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Maximum number of queued shards selected for one serial placement and apply pass.",
 	}
 	p.BalancerShardBatchSize.Init(base.mgr)
+
+	p.BalancerPrewarmEnabled = ParamItem{
+		Key:          "queryView.balancer.prewarmEnabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Export:       true,
+		Doc:          "Prewarm moved sealed segments using source QueryNode cache hints. Live changes apply to new balance plans and pending prewarm attempts.",
+	}
+	p.BalancerPrewarmEnabled.Init(base.mgr)
 
 	p.BalancerOptimizationEnabled = ParamItem{
 		Key:          "queryView.balancer.optimization.enabled",

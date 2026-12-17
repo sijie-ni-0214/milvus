@@ -308,6 +308,7 @@ func (c *Cache) UpdateBalanceConfig(config *api.BalanceConfig) bool {
 			policy := copy
 			policy.ReconcileInterval = previous.ReconcileInterval
 			policy.ShardBatchSize = previous.ShardBatchSize
+			policy.PrewarmEnabled = previous.PrewarmEnabled
 			if policy != *previous {
 				c.changed(api.TriggerScope{NodeChanged: true})
 			}

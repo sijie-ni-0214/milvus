@@ -179,6 +179,7 @@ TEST(IndexInventoryTest, LifecycleReadsDoNotResolveLazyEntry) {
 
     EXPECT_EQ(calls.load(), 0);
     EXPECT_EQ(inventory.Entries().size(), 1);
+    EXPECT_EQ(inventory.PeekIndex(entry.key), nullptr);
     EXPECT_TRUE(ResolvedIndexes(inventory).empty());
     EXPECT_EQ(calls.load(), 0);
 
@@ -191,6 +192,7 @@ TEST(IndexInventoryTest, LifecycleReadsDoNotResolveLazyEntry) {
         inventory.ResolveCapability(nullptr, entry.key.field_id);
     ASSERT_EQ(capability.entries().size(), 1);
     EXPECT_EQ(capability.entries().front().family, entry.family);
+    EXPECT_NE(inventory.PeekIndex(entry.key), nullptr);
     EXPECT_EQ(calls.load(), 1);
 
     auto reader = inventory.CreateIndexReader(nullptr, entry.key);

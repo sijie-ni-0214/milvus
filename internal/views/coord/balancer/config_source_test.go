@@ -81,6 +81,12 @@ func TestBalanceConfigSourcePublicationAndValidation(t *testing.T) {
 	require.EqualValues(t, 8, c.GetBalanceConfig().ShardBatchSize)
 	require.NoError(t, p.Reset(batchSize))
 	require.True(t, !takeScanRequest(b), "changing the bound needs no full scan")
+	prewarm := p.QueryViewCfg.BalancerPrewarmEnabled.Key
+	require.NoError(t, p.Save(prewarm, "true"))
+	require.True(t, c.GetBalanceConfig().PrewarmEnabled)
+	require.NoError(t, p.Reset(prewarm))
+	require.False(t, c.GetBalanceConfig().PrewarmEnabled)
+	require.False(t, takeScanRequest(b), "prewarm does not change placement")
 	pinned := newPlanningContext(c)
 	key := p.QueryViewCfg.BalancerMoveCostPerUnit.Key
 	require.NoError(t, p.Save(key, "3"))
