@@ -879,6 +879,12 @@ class SegmentLoadInfo {
         return result;
     }
 
+    // These identities remain available after manifest load info is compacted.
+    [[nodiscard]] const std::unordered_map<FieldId, std::vector<int64_t>>&
+    GetIndexIdsByField() const {
+        return field_index_id_cache_;
+    }
+
     // ==================== Binlog Info ====================
 
     [[nodiscard]] int
