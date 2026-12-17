@@ -15,8 +15,10 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type resourceSchedulingTestScheduler struct{ nodescheduler.Scheduler }
@@ -36,6 +38,7 @@ type resourceSchedulingFixture struct {
 	getMock   *mockey.Mocker
 	caughtUp  bool
 	onPrepare func(*segmentBinding) error
+	onRestore func(context.Context, *segcorepb.SegmentCacheState) error
 	onAdopt   func()
 	onRelease func()
 }
@@ -88,7 +91,11 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 		}
 		if err == nil {
 			a.target.base = &segmentBase{segment: &fakeTransformSegment{id: a.resource.id}, operationRefs: 1, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
-			a.result.Read = &resourceTestRead{}
+			read := &resourceTestRead{}
+			a.result.Read = read
+			if f.onRestore != nil {
+				a.result.Read = &migrationResourceTestRead{resourceTestRead: read, restore: f.onRestore}
+			}
 		}
 		a.complete(err)
 	}).Build()
@@ -155,6 +162,170 @@ func TestSegmentResourceSnapshotWithoutSchedulerDelay(t *testing.T) {
 		require.True(t, f.r.bindings[0].reported)
 		require.Empty(t, f.queue)
 		require.Empty(t, f.timers)
+	})
+}
+
+type migrationResourceTestRead struct {
+	*resourceTestRead
+	restore func(context.Context, *segcorepb.SegmentCacheState) error
+}
+
+func (*migrationResourceTestRead) RetainReadState() func() {
+	return func() {}
+}
+
+func (r *migrationResourceTestRead) RestoreCacheState(ctx context.Context, state *segcorepb.SegmentCacheState) error {
+	return r.restore(ctx, state)
+}
+
+func (*migrationResourceTestRead) SnapshotCacheState() (*segcorepb.SegmentCacheState, error) {
+	panic("destination read should never snapshot")
+}
+
+func TestSegmentResourceMigrationWarmupBeforeReady(t *testing.T) {
+	enabled := &paramtable.Get().QueryViewCfg.BalancerPrewarmEnabled
+	previous := enabled.SwapTempValue("true")
+	defer enabled.SwapTempValue(previous)
+	runResourceSchedulingTest(t, "migration Ready waits for best-effort prewarm", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		ready := make(chan struct{}, 1)
+		b.view.req.OnReady = func(map[int64][]int64) { ready <- struct{}{} }
+		b.manifest = 1
+		b.prewarm = &segcorepb.SegmentCacheState{SegmentId: f.r.id}
+		started := make(chan struct{})
+		finish := make(chan struct{})
+		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, caughtUp: true, cancel: func() {}, registration: instantTransformRegistration{}}
+		f.r.bases = append(f.r.bases, base)
+		f.r.reads = append(f.r.reads, &preparedSegmentRead{
+			schema: b.view.req.Meta.SchemaVersion, load: b.view.req.Meta.LoadInfoVersion, manifest: 1, base: base,
+			read: &migrationResourceTestRead{resourceTestRead: &resourceTestRead{}, restore: func(_ context.Context, _ *segcorepb.SegmentCacheState) error {
+				close(started)
+				<-finish
+				return context.DeadlineExceeded
+			}},
+		})
+		f.wake()
+		done := make(chan error, 1)
+		task := <-f.queue
+		go func() { done <- task.Execute(t.Context()) }()
+		<-started
+		require.Empty(t, ready)
+		close(finish)
+		require.NoError(t, <-done)
+		synctest.Wait()
+		require.Len(t, ready, 1)
+		require.Zero(t, f.prepares, "an already prepared read should be reused")
+	})
+}
+
+func TestMigrationPrewarmDuringAsyncCatchup(t *testing.T) {
+	enabled := &paramtable.Get().QueryViewCfg.BalancerPrewarmEnabled
+	previous := enabled.SwapTempValue("true")
+	defer enabled.SwapTempValue(previous)
+	mockey.PatchConvey("catch-up cannot publish the fresh read before cache restore returns", t, func() {
+		started, finish := make(chan struct{}), make(chan struct{})
+		p := &asyncResourcePreparer{readResult: func() segments.ReadState {
+			return &migrationResourceTestRead{resourceTestRead: &resourceTestRead{}, restore: func(ctx context.Context, _ *segcorepb.SegmentCacheState) error {
+				close(started)
+				select {
+				case <-finish:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+		}}
+		f, _ := setupAsyncResourceTest(t, p, 1)
+		req := f.request(1, 1, 1)
+		req.View.PrewarmSegments = []*segcorepb.SegmentCacheState{{SegmentId: 1000}}
+		f.manager.Acquire(req)
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cache restore did not start")
+		}
+		awaitAsyncCondition(t, func() bool {
+			return asyncResourceState(f, func(r *segmentResource) bool {
+				return len(r.reads) == 1 && r.reads[0].base.caughtUp
+			})
+		})
+		require.Empty(t, f.ready)
+		close(finish)
+		f.await(t, 1)
+		f.drop(t, req)
+		require.Empty(t, f.ready)
+		require.EqualValues(t, 1, p.bases.Load())
+	})
+}
+
+func TestSegmentResourceMigrationInlinePrewarm(t *testing.T) {
+	enabled := &paramtable.Get().QueryViewCfg.BalancerPrewarmEnabled
+	previous := enabled.SwapTempValue("true")
+	defer enabled.SwapTempValue(previous)
+	runResourceSchedulingTest(t, "fresh read prewarms in the load task even while catching up", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		f.caughtUp = false
+		hint := &segcorepb.SegmentCacheState{SegmentId: f.r.id}
+		b.prewarm = hint
+		calls := 0
+		f.onRestore = func(ctx context.Context, state *segcorepb.SegmentCacheState) error {
+			calls++
+			require.Same(t, hint, state)
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
+			return nil
+		}
+		f.wake()
+		f.runNext()
+		require.Equal(t, 1, calls)
+		f.runNext() // Physical completion schedules one reconciliation pass.
+		require.Equal(t, 1, calls)
+		require.Empty(t, f.queue)
+		require.False(t, b.reported)
+		f.r.manager.mu.Lock()
+		f.r.reads[0].base.caughtUp = true
+		f.r.publishReadyLocked()
+		f.r.manager.mu.Unlock()
+		require.True(t, b.reported)
+	})
+	runResourceSchedulingTest(t, "releasing a view cancels its inline prewarm before the read is freed", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		b.prewarm = &segcorepb.SegmentCacheState{SegmentId: f.r.id}
+		dropped := make(chan struct{})
+		f.onRestore = func(ctx context.Context, _ *segcorepb.SegmentCacheState) error {
+			f.r.manager.Release(ReleaseSegments{Key: b.view.req.Key, OnDropped: func() { close(dropped) }})
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			select {
+			case <-f.r.done:
+				t.Fatal("resource closed before prewarm returned")
+			default:
+			}
+			return ctx.Err()
+		}
+		f.wake()
+		f.runNext()
+		<-dropped
+		require.False(t, b.reported)
+		require.Empty(t, f.queue)
+	})
+	runResourceSchedulingTest(t, "disable during load skips an already delivered hint", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		b.prewarm = &segcorepb.SegmentCacheState{SegmentId: f.r.id}
+		f.onRestore = func(context.Context, *segcorepb.SegmentCacheState) error {
+			t.Fatal("disabled prewarm attempted to restore the cache")
+			return nil
+		}
+		f.onPrepare = func(*segmentBinding) error {
+			enabled.SwapTempValue("false")
+			return nil
+		}
+		f.wake()
+		f.runNext()
+		require.True(t, b.reported)
+		require.Nil(t, b.prewarm)
+		f.runNext()
+		require.Equal(t, 1, f.prepares)
+		require.Empty(t, f.queue)
 	})
 }
 

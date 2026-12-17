@@ -67,6 +67,10 @@ func readBalanceConfig(params *paramtable.ComponentParam) (*BalanceConfig, bool)
 		return nil, false
 	}
 	value.OptimizationEnabled = enabled
+	value.PrewarmEnabled, err = strconv.ParseBool(p.BalancerPrewarmEnabled.GetValue())
+	if err != nil {
+		return nil, false
+	}
 	return value, value.Valid()
 }
 
@@ -82,6 +86,7 @@ func (b *DefaultBalancer) watchBalanceConfig(ctx context.Context, params *paramt
 		p.BalancerOptimizationEnabled.Key,
 		p.BalancerReconcileInterval.Key,
 		p.BalancerShardBatchSize.Key,
+		p.BalancerPrewarmEnabled.Key,
 		p.BalancerResourceGroupWeight.Key,
 		p.BalancerShardConcentrationWeight.Key,
 		p.BalancerCollectionConcentrationWeight.Key,

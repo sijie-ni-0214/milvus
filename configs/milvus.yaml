@@ -1902,6 +1902,7 @@ queryView:
   balancer:
     reconcileInterval: 1m # Positive duration with a unit between periodic reconciles. Decrease for faster convergence and more coordinator work; increase to reduce scan frequency. Events reconcile independently.
     shardBatchSize: 100 # Maximum number of queued shards selected for one serial placement and apply pass.
+    prewarmEnabled: false # Prewarm moved sealed segments using source QueryNode cache hints. Live changes apply to new balance plans and pending prewarm attempts.
     optimization:
       enabled: true # Enables optional placement optimization. Disable to stop optional movement; mandatory recovery, version updates and releases continue independently of queryCoord.autoBalance.
       minScoreGain: 1 # Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.

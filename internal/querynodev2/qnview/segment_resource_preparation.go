@@ -285,6 +285,9 @@ func (a *segmentPreparation) completeOnce(err error) {
 			r.bases = append(r.bases, catchup)
 			r.operations.Add(1)
 			a.result.Base = nil
+			// Catch-up can proceed while the load worker restores the cache.
+			go r.catchup(catchup, replay)
+			replay = nil
 		}
 		if a.result.Read != nil {
 			prepared := a.target
@@ -295,7 +298,12 @@ func (a *segmentPreparation) completeOnce(err error) {
 			}
 			r.reads = append(r.reads, &prepared)
 			a.result.Read = nil
-			if a.target.base != nil && a.target.base.caughtUp {
+			// A detached owner no longer needs its hint. Other bindings can
+			// still prewarm this resident read during their own reconciliation.
+			if b := a.binding; b != nil && b.prewarm != nil {
+				r.restoreMigrationCacheLocked(r.ctx, b, &prepared)
+			}
+			if prepared.base.caughtUp {
 				r.publishReadyLocked()
 			}
 		}
@@ -315,10 +323,6 @@ func (a *segmentPreparation) completeOnce(err error) {
 		}
 	}
 	m.mu.Unlock()
-	if catchup != nil {
-		go r.catchup(catchup, replay)
-		replay = nil
-	}
 	if a.result.Read != nil {
 		a.result.Read.ReleaseReadState()
 	}

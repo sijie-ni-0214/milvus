@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -93,9 +94,15 @@ type segmentBinding struct {
 	// An ordinary minimum-version binding refreshes metadata after a failed preparation.
 	refreshSnapshot bool
 	prepared        *preparedSegmentRead
+	prewarm         *segcorepb.SegmentCacheState
 	reported        bool
 	retryAfter      time.Time
 	retryBackoff    *backoff.ExponentialBackOff
+}
+
+func (b *segmentBinding) needsPreparation() bool {
+	return b.view.collection != nil && b.view.buffer != nil && !b.view.failed &&
+		(b.prepared == nil || (b.prewarm != nil && b.prepared.base.catchupErr == nil))
 }
 
 type preparedSegmentRead struct {
@@ -174,6 +181,14 @@ func NewSegmentResourceManager(ctx context.Context, nodeScheduler nodescheduler.
 
 func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 	req = cloneAcquireSegments(req)
+	var prewarms map[int64]*segcorepb.SegmentCacheState
+	if len(req.View.GetPrewarmSegments()) > 0 {
+		prewarms = make(map[int64]*segcorepb.SegmentCacheState, len(req.View.GetPrewarmSegments()))
+		for _, state := range req.View.GetPrewarmSegments() {
+			prewarms[state.GetSegmentId()] = state
+		}
+		req.View.PrewarmSegments = nil
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	v := &viewResources{req: req, acquiredAt: time.Now(), ctx: ctx, cancel: cancel, dependenciesDone: make(chan struct{}), cleanupDone: make(chan struct{}), bindings: make(map[int64]*segmentBinding)}
 	m.mu.Lock()
@@ -199,7 +214,7 @@ func (m *SegmentResourceManager) Acquire(req AcquireSegments) {
 			if r == nil {
 				r = m.newResourceLocked(id, req.Meta.GetCollectionId())
 			}
-			b := &segmentBinding{view: v, resource: r, partitionID: partition.GetPartitionId()}
+			b := &segmentBinding{view: v, resource: r, partitionID: partition.GetPartitionId(), prewarm: prewarms[id]}
 			if i < len(partition.GetSegmentManifestVersions()) {
 				b.manifest = partition.GetSegmentManifestVersions()[i]
 			}
@@ -522,13 +537,19 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 		if b != nil {
 			currentVersion = r.sharedManifestVersionLocked()
 		}
-		needsFetch := b != nil && r.needsSnapshotLocked(b, currentVersion)
+		needsFetch := b != nil && b.prepared == nil && r.needsSnapshotLocked(b, currentVersion)
 		if b != nil && (yieldPreparation || (permit != nil && needsFetch)) {
 			// Publish ready reads immediately, but yield further physical work
 			// to the queue tail so one resource cannot monopolize a worker.
 			r.cursor, r.prioritySelections = cursor, selections
 			r.dirty = true
 			b = nil
+		}
+		if b != nil && b.prepared != nil {
+			// A resident read only needs its migration hint, not another physical load.
+			r.restoreMigrationCacheLocked(schedulerCtx, b, b.prepared)
+			yieldPreparation = true
+			continue
 		}
 		var waiting *segmentBinding
 		if b != nil && permit == nil {
@@ -700,7 +721,7 @@ func (r *segmentResource) publishReadyLocked() {
 
 // Decide whether to load from the same read scan that publishes readiness.
 // AppliedTimeTick can advance even while the manager lock is held.
-func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsLoad bool) {
+func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsPreparation bool) {
 	if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
 		return false
 	}
@@ -733,6 +754,10 @@ func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsLoad b
 			}
 			return !matched
 		}
+	}
+	// The hint stays attached while restore runs without the manager lock.
+	if b.prewarm != nil {
+		return true
 	}
 	if !b.reported {
 		b.reported = true
@@ -773,7 +798,7 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		// External manifests may change the row domain. Never replace a required
 		// historical external base with the current one or retry that mismatch forever.
 		// TODO: Decode the shared revision once when selecting among external bindings.
-		if r.snapshot != nil && b.requiresExactManifest() && snapshotManifestVersion(*r.snapshot) > b.manifest {
+		if b.prepared == nil && r.snapshot != nil && b.requiresExactManifest() && snapshotManifestVersion(*r.snapshot) > b.manifest {
 			b.failUnavailableManifestLocked()
 			continue
 		}
@@ -1375,10 +1400,10 @@ func (r *segmentResource) pendingPriorityLocked() int32 {
 	found := false
 	now := time.Now()
 	for _, b := range r.bindings {
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil || now.Before(b.retryAfter) {
+		if !b.needsPreparation() || now.Before(b.retryAfter) {
 			continue
 		}
-		if r.matchingReadLocked(b) != nil {
+		if b.prepared == nil && r.matchingReadLocked(b) != nil {
 			continue
 		}
 		value := b.view.req.Meta.GetControl().GetPreparationPriority()
