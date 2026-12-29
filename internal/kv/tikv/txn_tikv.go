@@ -154,9 +154,10 @@ var _ kv.MetaKv = (*txnTiKV)(nil)
 
 // txnTiKV implements MetaKv and TxnKV interface. It supports processing multiple kvs within one transaction.
 type txnTiKV struct {
-	snapshotScanSize int
-	txn              *txnkv.Client
-	rootPath         string
+	snapshotScanSize        int
+	parallelScanConcurrency int
+	txn                     *txnkv.Client
+	rootPath                string
 
 	requestTimeout time.Duration
 }
@@ -176,10 +177,11 @@ func NewTiKV(txn *txnkv.Client, rootPath string, options ...Option) *txnTiKV {
 	}
 
 	kv := &txnTiKV{
-		snapshotScanSize: Params.TiKVCfg.SnapshotScanSize.GetAsInt(),
-		txn:              txn,
-		rootPath:         rootPath,
-		requestTimeout:   opt.requestTimeout,
+		snapshotScanSize:        Params.TiKVCfg.SnapshotScanSize.GetAsInt(),
+		parallelScanConcurrency: max(1, Params.TiKVCfg.ParallelScanConcurrency.GetAsInt()),
+		txn:                     txn,
+		rootPath:                rootPath,
+		requestTimeout:          opt.requestTimeout,
 	}
 	return kv
 }
@@ -351,47 +353,17 @@ func (kv *txnTiKV) LoadWithPrefix(ctx context.Context, prefix string) ([]string,
 	start := time.Now()
 	prefix = kv.GetPath(prefix)
 
-	var loggingErr error
-	defer logWarnOnFailure(&loggingErr, "txnTiKV LoadWithPrefix() error", mlog.String("prefix", prefix))
-
-	// The snapshot iterator below does not accept a context, so honor
-	// caller cancellation explicitly before starting the scan.
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, nil, ctxErr
-	}
-
-	ss := getSnapshot(kv.txn, kv.snapshotScanSize)
-
-	// Retrieve key-value pairs with the specified prefix
-	startKey := []byte(prefix)
-	endKey := tikv.PrefixNextKey([]byte(prefix))
-	iter, err := ss.Iter(startKey, endKey)
+	var keys, values []string
+	err := kv.scanPrefix(ctx, prefix, kv.snapshotScanSize, func(key, value []byte) error {
+		keys = append(keys, string(key))
+		values = append(values, string(value))
+		return nil
+	})
 	if err != nil {
-		loggingErr = merr.WrapErrIoFailedReason(fmt.Sprintf("Failed to create iterater for LoadWithPrefix() for prefix: %s", prefix), err.Error())
-		return nil, nil, loggingErr
-	}
-	defer iter.Close()
-
-	var keys []string
-	var values []string
-
-	// Iterate over the key-value pairs. The iterator does not accept a
-	// context, so poll caller cancellation each step: a caller that has
-	// given up must not leave an unkillable scan running.
-	for iter.Valid() {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, ctxErr
+		if errors.Is(err, merr.ErrIoFailed) {
+			mlog.Warn(ctx, "txnTiKV LoadWithPrefix() error", mlog.String("prefix", prefix), mlog.Err(err))
 		}
-		val := iter.Value()
-		// Check if empty value placeholder
-		strVal := convertEmptyByteToString(val)
-		keys = append(keys, string(iter.Key()))
-		values = append(values, strVal)
-		err = iter.Next()
-		if err != nil {
-			loggingErr = merr.WrapErrIoFailedReason(fmt.Sprintf("Failed to iterate for LoadWithPrefix() for prefix: %s", prefix), err.Error())
-			return nil, nil, loggingErr
-		}
+		return nil, nil, err
 	}
 	CheckElapseAndWarn(start, "Slow txnTiKV LoadWithPrefix() operation", mlog.String("prefix", prefix))
 	return keys, values, nil
@@ -778,52 +750,58 @@ func (kv *txnTiKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[s
 	return nil
 }
 
-// WalkWithPrefix visits each kv with input prefix and apply given fn to it.
+// WalkWithPrefix visits keys in order and stops at the first callback error.
 func (kv *txnTiKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
 	start := time.Now()
 	prefix = kv.GetPath(prefix)
-
-	var loggingErr error
-	defer logWarnOnFailure(&loggingErr, "txnTiKV WalkWithPagination error", mlog.String("prefix", prefix))
-
-	// The snapshot iterator below does not accept a context, so honor
-	// caller cancellation explicitly before starting the scan.
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-
-	// Since only reading, use Snapshot for less overhead
-	ss := getSnapshot(kv.txn, paginationSize)
-
-	// Retrieve key-value pairs with the specified prefix
-	startKey := []byte(prefix)
-	endKey := tikv.PrefixNextKey([]byte(prefix))
-	iter, err := ss.Iter(startKey, endKey)
-	if err != nil {
-		loggingErr = merr.WrapErrIoFailedReason(fmt.Sprintf("Failed to create iterater for %s during WalkWithPrefix", prefix), err.Error())
-		return loggingErr
-	}
-	defer iter.Close()
-
-	// Iterate over the key-value pairs. The iterator does not accept a
-	// context, so poll caller cancellation each step: a caller that has
-	// given up must not leave an unkillable scan running.
-	for iter.Valid() {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	if err := kv.scanPrefix(ctx, prefix, paginationSize, fn); err != nil {
+		if errors.Is(err, merr.ErrIoFailed) {
+			mlog.Warn(ctx, "txnTiKV WalkWithPagination error", mlog.String("prefix", prefix), mlog.Err(err))
 		}
-		err = fn(iter.Key(), decodeValue(iter.Value()))
-		if err != nil {
-			return err
-		}
-		err = iter.Next()
-		if err != nil {
-			loggingErr = merr.WrapErrIoFailedReason(fmt.Sprintf("Failed to move Iterator after key %s for WalkWithPrefix", string(iter.Key())), err.Error())
-			return loggingErr
-		}
+		return err
 	}
 	CheckElapseAndWarn(start, "Slow txnTiKV WalkWithPagination() operation", mlog.String("prefix", prefix))
 	return nil
+}
+
+// scanPrefix takes an absolute prefix. Outside MixCoord recovery it uses the
+// ordinary MaxSnapshotTS iterator without planning Region ranges.
+func (kv *txnTiKV) scanPrefix(ctx context.Context, prefix string, pageSize int, fn func([]byte, []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	start := []byte(prefix)
+	end := tikv.PrefixNextKey(start)
+	if scans, ok := recoveringClients.Get(kv.txn); ok {
+		bounds, err := kv.regionBounds(ctx, start, end)
+		if err != nil {
+			return err
+		}
+		// Recovery may have finished while PD was locating the ranges.
+		if len(bounds) != 0 && scans.Add(typeutil.LifetimeStateWorking) {
+			defer scans.Done()
+			return kv.walkRegions(ctx, bounds, pageSize, fn)
+		}
+	}
+
+	snap := getSnapshot(kv.txn, pageSize)
+	iter, err := snap.Iter(start, end)
+	if err != nil {
+		return merr.WrapErrIoFailedErr(err, "start TiKV scan for %q", prefix)
+	}
+	defer iter.Close()
+	for iter.Valid() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(iter.Key(), decodeValue(iter.Value())); err != nil {
+			return err
+		}
+		if err := iter.Next(); err != nil {
+			return merr.WrapErrIoFailedErr(err, "advance TiKV scan for %q", prefix)
+		}
+	}
+	return ctx.Err()
 }
 
 // runWriteTxnWithRetry begins a transaction, applies build to it and commits,

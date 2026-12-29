@@ -524,6 +524,8 @@ type TiKVConfig struct {
 	GCEnabled        ParamItem          `refreshable:"true"`
 	GCLifeTime       ParamItem          `refreshable:"true"`
 	GCInterval       ParamItem          `refreshable:"true"`
+
+	ParallelScanConcurrency ParamItem `refreshable:"false"`
 }
 
 func (p *TiKVConfig) Init(base *BaseTable) {
@@ -600,6 +602,15 @@ func (p *TiKVConfig) Init(base *BaseTable) {
 		Export:       true,
 	}
 	p.SnapshotScanSize.Init(base.mgr)
+
+	p.ParallelScanConcurrency = ParamItem{
+		Key:          "tikv.parallelScanConcurrency",
+		Version:      "3.1.0",
+		DefaultValue: "4",
+		Doc:          "Maximum concurrent Region reads per prefix scan during MixCoord recovery.",
+		Export:       true,
+	}
+	p.ParallelScanConcurrency.Init(base.mgr)
 
 	p.TiKVUseSSL = ParamItem{
 		Key:          "tikv.ssl.enabled",

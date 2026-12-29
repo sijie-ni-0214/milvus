@@ -29,12 +29,16 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/testutils"
+	tikvclient "github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/txnkv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord"
 	internalhttp "github.com/milvus-io/milvus/internal/http"
+	tikvkv "github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
@@ -252,6 +256,8 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		defer mgrRoute.UnPatch()
 		streamStop := mockey.Mock((*streamingcoord.Server).Stop).Return().Build()
 		defer streamStop.UnPatch()
+		legacyGC := mockey.Mock((*rootcoord.Core).StartLegacyGC).Return().Build()
+		defer legacyGC.UnPatch()
 
 		done := make(chan struct{})
 		go func() {
@@ -269,6 +275,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 		assert.False(t, onActiveCalled)
 		assert.False(t, mgrRouteCalled)
+		assert.Zero(t, legacyGC.Times())
 		assert.Nil(t, core.posixCleanupCancel)
 		core.OnActive(func() {
 			onActiveCalled = true
@@ -310,6 +317,14 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		defer rcDDL.UnPatch()
 		walCB := mockey.Mock(RegisterWALCallbacks).Return().Build()
 		defer walCB.UnPatch()
+		legacyGC := mockey.Mock((*rootcoord.Core).StartLegacyGC).To(func() {
+			select {
+			case <-core.RecoveryDone():
+			default:
+				t.Fatal("legacy GC started before MixCoord recovery completed")
+			}
+		}).Build()
+		defer legacyGC.UnPatch()
 		mgrRoute := mockey.Mock(RegisterMgrRoute).To(func(*mixCoordImpl) {
 			mgrRouteCalled = true
 		}).Build()
@@ -319,6 +334,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 
 		assert.Equal(t, commonpb.StateCode_Healthy, core.GetStateCode())
 		assert.Equal(t, 1, onActiveCalls)
+		assert.Equal(t, 1, legacyGC.Times())
 		assert.True(t, mgrRouteCalled)
 		require.NoError(t, core.WaitForRecovery(t.Context()))
 	})
@@ -444,6 +460,55 @@ func TestMixCoordDropCollectionDataView(t *testing.T) {
 
 		assert.NoError(t, coord.DropCollectionDataView(context.Background(), 100))
 	})
+}
+
+func TestMixCoordTiKVRecoveryScope(t *testing.T) {
+	client, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	testutils.BootstrapWithMultiRegions(cluster, []byte("root/p/1"))
+	store, err := tikvclient.NewTestTiKVStore(client, pd, nil, nil, 0)
+	require.NoError(t, err)
+	defer store.Close()
+	txn := &txnkv.Client{KVStore: store}
+	// StreamingCoord's store already exists when the standby is activated.
+	meta := tikvkv.NewTiKV(txn, "root")
+	scan := func(t *testing.T) {
+		_, _, err := meta.LoadWithPrefix(t.Context(), "p/")
+		require.NoError(t, err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		initErr error
+	}{
+		{"success", nil},
+		{"failed initialization", merr.ErrDataIntegrity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &mixCoordImpl{ctx: t.Context(), tikvCli: txn, session: &sessionutil.Session{}}
+			ts, err := txn.GetTimestamp(t.Context())
+			require.NoError(t, err)
+			tso := mockey.Mock((*txnkv.Client).GetTimestamp).Return(ts, nil).Build()
+			defer tso.UnPatch()
+			init := mockey.Mock((*mixCoordImpl).initInternal).To(func(*mixCoordImpl) error {
+				scan(t)
+				require.Equal(t, 1, tso.Times())
+				return tc.initErr
+			}).Build()
+			defer init.UnPatch()
+			enable := mockey.Mock((*mixCoordImpl).enableExternalAccess).To(func(*mixCoordImpl) {
+				scan(t)
+			}).Build()
+			defer enable.UnPatch()
+
+			scan(t)
+			require.Zero(t, tso.Times())
+			require.ErrorIs(t, s.activateFunc(), tc.initErr)
+			require.Equal(t, tc.initErr == nil, enable.Times() == 1)
+			scan(t)
+			require.Equal(t, 1, tso.Times(), "only initialization may pin a snapshot")
+		})
+	}
 }
 
 func TestMixCoordDataViewRecoveryFailure(t *testing.T) {

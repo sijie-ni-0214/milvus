@@ -294,6 +294,7 @@ func TestServiceParam(t *testing.T) {
 
 	t.Run("test tikvConfig", func(t *testing.T) {
 		Params := &SParams.TiKVCfg
+		assert.Equal(t, 4, Params.ParallelScanConcurrency.GetAsInt())
 
 		assert.NotZero(t, len(Params.Endpoints.GetAsStrings()))
 		t.Logf("tikv endpoints = %s", Params.Endpoints.GetAsStrings())

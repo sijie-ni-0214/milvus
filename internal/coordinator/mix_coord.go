@@ -173,6 +173,11 @@ func (s *mixCoordImpl) activateFunc() error {
 	mlog.Info(s.ctx, "mixCoord switch from standby to active, activating")
 	var err error
 	s.initOnce.Do(func() {
+		if s.tikvCli != nil {
+			// Drain snapshot reads before enableExternalAccess starts TiKV GC.
+			finish := tikv.BeginRecovery(s.tikvCli)
+			defer finish()
+		}
 		if err = s.initInternal(); err != nil {
 			mlog.Error(s.ctx, "mixCoord init failed", mlog.Err(err))
 		}
@@ -280,6 +285,9 @@ func (s *mixCoordImpl) enableExternalAccess() {
 		return
 	}
 	s.recoveryBarrier.Ready()
+
+	// During recovery MixCoord would wait for these background scans to finish.
+	s.rootcoordServer.StartLegacyGC()
 }
 
 func (s *mixCoordImpl) AllocatorsReady() <-chan struct{} {

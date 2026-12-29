@@ -41,7 +41,6 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metacache"
-	"github.com/milvus-io/milvus/internal/metastore"
 	kvmetastore "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/rootcoord/telemetry"
@@ -394,25 +393,16 @@ func (c *Core) initKVCreator() {
 
 func (c *Core) initMetaTable(initCtx context.Context) error {
 	fn := func() error {
-		var catalog metastore.RootCoordCatalog
-
 		switch Params.MetaStoreCfg.MetaStoreType.GetValue() {
 		case util.MetaStoreTypeEtcd:
 			mlog.Info(initCtx, "Using etcd as meta storage.")
-			metaKV := c.metaKVCreator()
-			kvmetastore.StartLegacySnapshotGC(c.ctx, metaKV)
-			kvmetastore.StartLegacyTombstoneGC(c.ctx, metaKV)
-			catalog = kvmetastore.NewCatalog(metaKV, kvmetastore.WithRecoveredCollectionIDs(c.reportRecoveredCollectionIDs))
 		case util.MetaStoreTypeTiKV:
 			mlog.Info(initCtx, "Using tikv as meta storage.")
-			metaKV := c.metaKVCreator()
-			kvmetastore.StartLegacySnapshotGC(c.ctx, metaKV)
-			kvmetastore.StartLegacyTombstoneGC(c.ctx, metaKV)
-			catalog = kvmetastore.NewCatalog(metaKV, kvmetastore.WithRecoveredCollectionIDs(c.reportRecoveredCollectionIDs))
 		default:
 			return retry.Unrecoverable(merr.WrapErrServiceInternalMsg("not supported meta store: %s", Params.MetaStoreCfg.MetaStoreType.GetValue()))
 		}
 
+		catalog := kvmetastore.NewCatalog(c.metaKVCreator(), kvmetastore.WithRecoveredCollectionIDs(c.reportRecoveredCollectionIDs))
 		meta, err := NewMetaTable(c.ctx, catalog, c.tsoAllocator)
 		if err != nil {
 			return err
@@ -423,6 +413,13 @@ func (c *Core) initMetaTable(initCtx context.Context) error {
 	}
 
 	return retry.Do(initCtx, fn, retry.Attempts(10))
+}
+
+// StartLegacyGC starts background cleanup after MixCoord has finished recovery.
+func (c *Core) StartLegacyGC() {
+	metaKV := c.metaKVCreator()
+	kvmetastore.StartLegacySnapshotGC(c.ctx, metaKV)
+	kvmetastore.StartLegacyTombstoneGC(c.ctx, metaKV)
 }
 
 func (c *Core) initIDAllocator(initCtx context.Context) error {

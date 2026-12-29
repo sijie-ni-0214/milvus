@@ -94,6 +94,10 @@ func TestCoreInitWithEtcd(t *testing.T) {
 	// This fresh metadata store has no schema broadcasts to recover.
 	pending := mockey.Mock(broadcast.GetPendingSchemaFileResources).Return(nil).Build()
 	defer pending.UnPatch()
+	snapshotGC := mockey.Mock(rootcoord.StartLegacySnapshotGC).Return().Build()
+	defer snapshotGC.UnPatch()
+	tombstoneGC := mockey.Mock(rootcoord.StartLegacyTombstoneGC).Return().Build()
+	defer tombstoneGC.UnPatch()
 	client := newIsolatedEtcdClient(t)
 	storageType := Params.CommonCfg.StorageType.SwapTempValue("local")
 	defer Params.CommonCfg.StorageType.SwapTempValue(storageType)
@@ -109,6 +113,12 @@ func TestCoreInitWithEtcd(t *testing.T) {
 	require.NotNil(t, core.storage)
 	_, err = core.CollectionSource()
 	require.NoError(t, err)
+	require.Zero(t, snapshotGC.Times())
+	require.Zero(t, tombstoneGC.Times())
+
+	core.StartLegacyGC()
+	require.Equal(t, 1, snapshotGC.Times())
+	require.Equal(t, 1, tombstoneGC.Times())
 }
 
 func TestAllocatorsDuringMetadataRecovery(t *testing.T) {
