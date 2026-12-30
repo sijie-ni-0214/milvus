@@ -908,40 +908,28 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if s.meta != nil {
 		return nil
 	}
-	// List the persisted DataViews while the phases below recover SegmentMeta
-	// and Collections. No DataView key can change before RecoverManager: every
-	// writer goes through the DataViewManager it builds, the DDL callbacks that
-	// reach the manager are registered only after recovery, and external RPCs
-	// wait for the recovery barrier. A failed RecoverManager attempt may have
-	// dropped or written keys, so only the first attempt uses this listing.
-	listCtx, cancelList := context.WithCancel(s.ctx)
-	var (
-		listed      = make(chan struct{})
-		listedErr   error
-		listedViews []*viewpb.DataViewOfCollection
-	)
-	go func() {
-		defer close(listed)
-		started := time.Now()
-		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
-		if listedErr == nil {
-			mlog.Info(listCtx, "DataView recovery read done", mlog.Int("numViews", len(listedViews)), mlog.Duration("duration", time.Since(started)))
-		}
-	}()
-	defer func() {
-		cancelList()
-		<-listed
-	}()
 	var (
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
 	record := timerecord.NewTimeRecorder("datacoord recovery")
 	prefetched := s.metaPrefetch.Swap(nil)
-	defer func() { prefetched.close() }()
 	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
 		prefetched.close()
 		prefetched = nil
+	}
+	var views *conc.Future[[]*viewpb.DataViewOfCollection]
+	if prefetched != nil {
+		// The listing can outlive the segment and index reads.
+		defer prefetched.close()
+		views = prefetched.views
+	} else {
+		ctx, cancel := context.WithCancel(s.ctx)
+		views = startDataViewRead(ctx, s.catalog)
+		defer func() {
+			cancel()
+			_, _ = views.Await()
+		}()
 	}
 	mlog.Info(s.ctx, "datacoord recovery inputs ready", mlog.Bool("prefetched", prefetched != nil), mlog.Duration("duration", record.RecordSpan()))
 	reloadEtcdFn := func() error {
@@ -952,7 +940,6 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		var reads *metacache.RecoveryRead
 		var indexRead *conc.Future[*index.IndexMeta]
 		if prefetched != nil {
-			defer prefetched.close()
 			reads = prefetched.segments
 			indexRead = prefetched.index
 			prefetched = nil
@@ -1019,12 +1006,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}
 		if firstAttempt {
 			firstAttempt = false
-			<-listed
+			listedViews, listedErr := views.Await()
 			if listedErr != nil {
 				return listedErr
 			}
 			options = append(options, dataview.WithListedDataViews(listedViews))
-			listedViews = nil
 		}
 		var err error
 		recoveryCtx, cancel := context.WithCancel(s.ctx)

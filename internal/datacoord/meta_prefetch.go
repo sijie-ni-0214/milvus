@@ -19,10 +19,13 @@ package datacoord
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 )
 
@@ -31,6 +34,20 @@ type metaPrefetch struct {
 	collectionIDs []int64
 	segments      *metacache.RecoveryRead
 	index         *conc.Future[*index.IndexMeta]
+	views         *conc.Future[[]*viewpb.DataViewOfCollection]
+}
+
+// No DataView writer runs until RecoverManager. Only its first attempt
+// can consume this listing, since reconciliation itself can change keys.
+func startDataViewRead(ctx context.Context, catalog metastore.GenericCatalog) *conc.Future[[]*viewpb.DataViewOfCollection] {
+	return conc.Go(func() ([]*viewpb.DataViewOfCollection, error) {
+		started := time.Now()
+		views, err := metastore.ListDataViews(ctx, catalog)
+		if err == nil {
+			mlog.Info(ctx, "DataView recovery read done", mlog.Int("numViews", len(views)), mlog.Duration("duration", time.Since(started)))
+		}
+		return views, err
+	})
 }
 
 func startMetaPrefetch(ctx context.Context, catalog metastore.GenericCatalog, metaStore metacache.MetaStore, collectionIDs []int64) *metaPrefetch {
@@ -41,6 +58,7 @@ func startMetaPrefetch(ctx context.Context, catalog metastore.GenericCatalog, me
 	return &metaPrefetch{
 		cancel:        cancel,
 		collectionIDs: ids,
+		views:         startDataViewRead(recoveryCtx, catalog),
 		segments:      metaStore.StartRecoveryRead(recoveryCtx, ids),
 		index: conc.Go(func() (*index.IndexMeta, error) {
 			return index.NewIndexMetaWithRecoveryContext(ctx, recoveryCtx, catalog, ids)
@@ -59,6 +77,7 @@ func (p *metaPrefetch) close() {
 		p.cancel()
 		p.segments.Wait()
 		_, _ = p.index.Await()
+		_, _ = p.views.Await()
 	}
 }
 

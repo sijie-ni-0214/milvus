@@ -36,6 +36,7 @@ import (
 func TestMetaPrefetchReplacesRecoveryScans(t *testing.T) {
 	ctx := context.Background()
 	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.DataViewType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.IndexType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, []string{"1"}, metastore.ListOptions{}).Return(catalogmocks.ListResultOf([]*model.SegmentIndex{{
 		CollectionID: 1, PartitionID: 100, SegmentID: 10, IndexID: 1000, BuildID: 10000,
@@ -59,6 +60,9 @@ func TestMetaPrefetchReplacesRecoveryScans(t *testing.T) {
 	store := meta.NewMetaStoreWithCollections(catalog, 1, 2)
 	prefetched := startMetaPrefetch(ctx, catalog, store, []int64{2, 1})
 	defer prefetched.close()
+	views, err := prefetched.views.Await()
+	require.NoError(t, err)
+	require.Empty(t, views)
 	indexMeta, err := prefetched.index.Await()
 	require.NoError(t, err)
 	dm := &domainMetas{}

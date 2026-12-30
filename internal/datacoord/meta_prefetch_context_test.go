@@ -52,6 +52,7 @@ func TestMetaPrefetchIndexWriteContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		catalog := newCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.DataViewType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Once()
 		catalogmocks.ExpectListSegments(catalog, int64(1), nil, nil).Maybe()
 		catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
 		store := metacache.NewMetaStore(catalog)
@@ -91,6 +92,12 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 	fieldReadStarted := make(chan struct{})
 	segmentReadStarted := make(chan struct{})
 	catalog := catalogmocks.NewGenericCatalog(t)
+	viewReadStarted := make(chan struct{})
+	catalog.EXPECT().List(mock.Anything, metastore.DataViewType, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+		close(viewReadStarted)
+		<-ctx.Done()
+		return metastore.ListResult{}, ctx.Err()
+	}).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.IndexType, []string(nil), metastore.ListOptions{}).RunAndReturn(func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
 		close(fieldReadStarted)
 		<-ctx.Done()
@@ -109,7 +116,7 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 		cancel()
 		prefetched.close()
 	})
-	for _, started := range []chan struct{}{fieldReadStarted, segmentReadStarted} {
+	for _, started := range []chan struct{}{fieldReadStarted, segmentReadStarted, viewReadStarted} {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
@@ -126,6 +133,7 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 		t.Fatal("prefetch cleanup did not cancel and join index recovery")
 	}
 	require.NoError(t, ctx.Err(), "canceling recovery must not stop the server")
+	require.ErrorIs(t, prefetched.views.Err(), context.Canceled)
 	indexMeta, err := prefetched.index.Await()
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, indexMeta, "failed recovery must not publish partial metadata")
@@ -143,6 +151,7 @@ func TestMetaPrefetchCloseCancelsSegmentReads(t *testing.T) {
 
 	started := make(chan struct{}, 2)
 	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.DataViewType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
