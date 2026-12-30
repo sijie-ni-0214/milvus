@@ -17,6 +17,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strconv"
@@ -88,4 +89,28 @@ func RangeBounds(prefix string, ids []int64, ranges int) []string {
 		}
 	}
 	return bounds
+}
+
+// ParseRecoveryKeyID returns the id of a key of the form <fullPrefix><id>/<rest>.
+// The id must be written as fmt %d writes it, which is how the per-id prefixes
+// read by ListCollections are built.
+func ParseRecoveryKeyID(fullPrefix []byte, key []byte) (int64, bool) {
+	rest, ok := bytes.CutPrefix(key, fullPrefix)
+	if !ok {
+		return 0, false
+	}
+	end := bytes.IndexByte(rest, '/')
+	if end < 0 {
+		return 0, false
+	}
+	idText := rest[:end]
+	id, err := strconv.ParseInt(string(idText), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	var canonical [20]byte
+	if !bytes.Equal(strconv.AppendInt(canonical[:0], id, 10), idText) {
+		return 0, false
+	}
+	return id, true
 }

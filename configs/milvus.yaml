@@ -79,7 +79,7 @@ tikv:
   kvSubPath: kv # kvRootPath = rootPath + '/' + kvSubPath
   requestTimeout: 10000 # ms, tikv request timeout
   snapshotScanSize: 256 # batch size of tikv snapshot scan
-  parallelScanConcurrency: 4 # Maximum concurrent Region reads per prefix scan during MixCoord recovery
+  parallelScanConcurrency: 4 # Maximum concurrent Region reads per logical range during MixCoord recovery. An ordinary prefix scan uses one range.
   ssl:
     enabled: false # Whether to support TiKV secure connection mode
     tlsCert:  # path to your cert file

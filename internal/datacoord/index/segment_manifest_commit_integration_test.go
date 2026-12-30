@@ -803,7 +803,7 @@ func testSummaryModeLateCompletion(t *testing.T, replaceColumn bool) {
 	ctx := t.Context()
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100, IndexName: "idx"}))
 	root := t.TempDir()
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}

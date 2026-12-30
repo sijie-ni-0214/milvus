@@ -48,7 +48,7 @@ func testSummaryCopyPublishesInventory(t *testing.T, reportedMemSize *uint64, ex
 	fixture.SetT(t)
 	task, copies, mt, resp := fixture.newCopiedManifestResultFixture()
 	im := testCopyIndexMeta(mt)
-	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	result := resp.GetSegmentResults()[0]
 	result.ManifestIndexRewritten = proto.Bool(true)
 	result.ManifestIndexBuildIds = []int64{9001}

@@ -607,7 +607,7 @@ func (p *TiKVConfig) Init(base *BaseTable) {
 		Key:          "tikv.parallelScanConcurrency",
 		Version:      "3.1.0",
 		DefaultValue: "4",
-		Doc:          "Maximum concurrent Region reads per prefix scan during MixCoord recovery.",
+		Doc:          "Maximum concurrent Region reads per logical range during MixCoord recovery. An ordinary prefix scan uses one range.",
 		Export:       true,
 	}
 	p.ParallelScanConcurrency.Init(base.mgr)
@@ -771,8 +771,9 @@ func (p *MetaStoreConfig) Init(base *BaseTable) {
 		Key:          "metastore.parallelScanRanges",
 		Version:      "3.1.0",
 		DefaultValue: "8",
-		Doc: `Number of parallel etcd ranges for each RootCoord child metadata prefix during recovery.
-All ranges and pages of one prefix read the same revision. Set to 1 for the original serial prefix walk. Maximum 64.`,
+		Doc: `Number of key ranges for each RootCoord child and DataCoord collection-scoped metadata prefix during recovery.
+All ranges and pages of one prefix read the same revision. TiKV can read up to tikv.parallelScanConcurrency Regions per range.
+Set to 1 to use the ordinary prefix walk. Maximum 64.`,
 		Formatter: func(value string) string {
 			return strconv.Itoa(min(max(getAsInt(value), 1), 64))
 		},

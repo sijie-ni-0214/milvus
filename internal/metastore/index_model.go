@@ -20,9 +20,11 @@ import (
 	"context"
 	"reflect"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -48,6 +50,32 @@ var IndexType = RegisterModelType(ModelType{
 		return model.UnmarshalIndexModel(info), nil
 	},
 })
+
+// ListIndexesForRecovery returns all field indexes in key-ordered batches.
+// Collection IDs only determine range boundaries. GC still needs deleted
+// indexes belonging to collections that RootCoord no longer lists.
+func ListIndexesForRecovery(ctx context.Context, c GenericCatalog, collectionIDs []int64) ([][]*model.Index, error) {
+	cuts := collectionCuts(collectionIDs)
+	if scanner, ok := c.(CollectionScanner); ok && len(cuts) > 0 {
+		batches := make([][]*model.Index, len(cuts)+1)
+		err := scanner.WalkCollections(ctx, IndexType, &CollectionScan{Cuts: cuts}, nil, func(i int, record any) error {
+			batches[i] = append(batches[i], record.(*model.Index))
+			return nil
+		})
+		if err == nil {
+			return batches, nil
+		}
+		if !errors.Is(err, kv.ErrCompacted) {
+			return nil, err
+		}
+		// Discard partial ranges and let List retry at a fresh revision.
+	}
+	indexes, err := ListValues[*model.Index](ctx, c, IndexType, nil)
+	if err != nil {
+		return nil, err
+	}
+	return [][]*model.Index{indexes}, nil
+}
 
 // SaveIndex returns an UpdateAction that creates or replaces index.
 func SaveIndex(index *model.Index) UpdateAction { return save(index) }

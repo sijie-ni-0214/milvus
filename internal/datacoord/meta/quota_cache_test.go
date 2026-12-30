@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"iter"
 	"math/rand"
 	"runtime"
 	"strconv"
@@ -162,9 +163,9 @@ func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
 
 	var discarded weak.Pointer[SegmentsInfo]
 	func() {
-		var rebuild func(*SegmentsInfo)
-		observe := mockey.Mock((*SegmentsInfo).RebuildFromStore).Origin(&rebuild).To(func(s *SegmentsInfo) {
-			rebuild(s)
+		var rebuild func(*SegmentsInfo, iter.Seq[*datapb.SegmentInfo])
+		observe := mockey.Mock((*SegmentsInfo).RebuildFromStore).Origin(&rebuild).To(func(s *SegmentsInfo, segments iter.Seq[*datapb.SegmentInfo]) {
+			rebuild(s, segments)
 			discarded = weak.Make(s)
 		}).Build()
 		defer observe.UnPatch()

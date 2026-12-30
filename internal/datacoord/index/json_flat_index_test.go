@@ -654,7 +654,7 @@ func TestJSONFlatSummaryModeProjections(t *testing.T) {
 			im.updateCollectionIndex(definition)
 			store := metacache.NewMetaStore(nil)
 			store.LoadSegments([]*datapb.SegmentInfo{{ID: 100, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: definition.FieldID, BuildId: 1000, HasArtifact: true}}}})
-			require.NoError(t, im.UseSegmentSummaries(store))
+			require.NoError(t, im.UseSegmentSummaries(store, store.RangeAllSegments))
 			physical := scenario == "scalar extras" || scenario == "typed path"
 			assert.Equal(t, physical, len(im.GetSegmentIndexSummaries(1, 100)) == 1)
 			assert.Equal(t, physical, len(im.GetSegmentsIndexStates(1, []int64{100})[100]) == 1)
@@ -681,7 +681,7 @@ func TestJSONFlatInspectorDeduplicatesCompletedSummaryWithColdSchema(t *testing.
 	im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
 	store := metacache.NewMetaStore(nil)
 	store.LoadSegments([]*datapb.SegmentInfo{{ID: 100, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 102, BuildId: 1000}}}})
-	require.NoError(t, im.UseSegmentSummaries(store))
+	require.NoError(t, im.UseSegmentSummaries(store, store.RangeAllSegments))
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) (*meta.CollectionInfo, error) {
 		schema = jsonFlatTestSchema()
@@ -707,7 +707,7 @@ func TestJSONFlatManifestOwnershipDoesNotAdmitNewBuilds(t *testing.T) {
 				ID: 100, CollectionID: 1,
 				IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 101, BuildId: 1000, HasArtifact: true}},
 			}})
-			require.NoError(t, im.UseSegmentSummaries(store))
+			require.NoError(t, im.UseSegmentSummaries(store, store.RangeAllSegments))
 			owned := im.GetAllSegmentIndexSummaries(100)
 			require.Len(t, owned, 1)
 			require.True(t, owned[0].HasArtifact)

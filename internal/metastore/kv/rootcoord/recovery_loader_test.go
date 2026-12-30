@@ -331,7 +331,7 @@ func TestParseRecoveryKeyID(t *testing.T) {
 		{key: "root/root-coord/fields/100/1", ok: false},
 	}
 	for _, c := range cases {
-		id, ok := parseRecoveryKeyID(prefix, []byte(c.key))
+		id, ok := kv.ParseRecoveryKeyID(prefix, []byte(c.key))
 		assert.Equal(t, c.ok, ok, c.key)
 		assert.Equal(t, c.id, id, c.key)
 	}
@@ -368,6 +368,7 @@ func (c *countingRangeMetaKV) WalkWithPrefixInRanges(ctx context.Context, prefix
 func newTiKVRecoveryStore(t *testing.T) kv.MetaKv {
 	client := tikv.SetupLocalTxn()
 	t.Cleanup(func() { client.Close() })
+	t.Cleanup(tikvkv.BeginRecovery(client))
 	return tikvkv.NewTiKV(client, fmt.Sprintf("test/meta/rootcoord-recovery-%d", rand.Int()))
 }
 
@@ -525,6 +526,8 @@ func recoveryJSON(t *testing.T, collectionsByDB map[int64][]*model.Collection) s
 
 func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) {
 	params := paramtable.Get()
+	oldRanges := params.MetaStoreCfg.ParallelScanRanges.SwapTempValue("4")
+	defer params.MetaStoreCfg.ParallelScanRanges.SwapTempValue(oldRanges)
 	params.Save(params.MetaStoreCfg.PaginationSize.Key, "2")
 	defer params.Reset(params.MetaStoreCfg.PaginationSize.Key)
 
@@ -554,12 +557,7 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 				expected[dbID] = collections
 			}
 
-			var ranged *countingRangeMetaKV
-			var batchKV kv.MetaKv = batchStore
-			if name == "etcd" {
-				ranged = &countingRangeMetaKV{countingMetaKV: batchStore, walker: batchStore.MetaKv.(kv.RangeWalker)}
-				batchKV = ranged
-			}
+			batchKV := &countingRangeMetaKV{countingMetaKV: batchStore, walker: batchStore.MetaKv.(kv.RangeWalker)}
 			batchCatalog := NewCatalog(batchKV).(*Catalog)
 			actual, err := batchCatalog.ListCollectionsForRecovery(ctx, dbIDs, typeutil.MaxTimestamp)
 			require.NoError(t, err)
@@ -595,12 +593,8 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
-			if ranged != nil {
-				assert.EqualValues(t, 4, ranged.rangeWalks.Load())
-				assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
-			} else {
-				assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
-			}
+			assert.EqualValues(t, 4, batchKV.rangeWalks.Load())
+			assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
 		})
 	}
 }

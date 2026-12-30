@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"iter"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSegmentsInfo_MetaStore_GetSegment(t *testing.T) {
@@ -586,6 +588,43 @@ func TestNewSegmentInfo_PreservesExplicitStats(t *testing.T) {
 	assert.Same(t, explicit, seg.GetStats(), "supplied Stats must not be replaced")
 }
 
+type failingSummaryCatalog struct {
+	SegmentIndexCatalog
+}
+
+func (failingSummaryCatalog) UseSegmentSummaries(_ metacache.MetaView, segments iter.Seq[*datapb.SegmentInfo]) error {
+	for range segments {
+		return merr.ErrServiceUnavailable
+	}
+	return nil
+}
+
+func TestRebuildSegmentMetadataRunsInParallel(t *testing.T) {
+	mt := &Meta{Segments: NewSegmentsInfo(metacache.NewMetaStore(nil)), IndexCatalog: failingSummaryCatalog{}}
+	// Neither reader can complete until both have started traversing.
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- mt.rebuildSegmentMetadata(func(yield func(*datapb.SegmentInfo) bool) {
+			started <- struct{}{}
+			<-release
+			yield(&datapb.SegmentInfo{ID: 42})
+		})
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("the two recovery readers did not overlap")
+		}
+	}
+	close(release)
+	require.ErrorIs(t, <-done, merr.ErrServiceUnavailable)
+	require.NotNil(t, mt.Segments.dcStateOf(42))
+}
+
 // TestRebuildFromStore covers the recovery path: segments loaded straight into
 // the shared store bypass SetSegment, so the compaction relations and the
 // per-segment transient state have to be seeded explicitly. Without it
@@ -605,7 +644,7 @@ func TestRebuildFromStore(t *testing.T) {
 	assert.True(t, ok)
 	assert.Empty(t, compactTos)
 
-	segments.RebuildFromStore()
+	segments.RebuildFromStore(store.RangeAllSegments)
 
 	compactTos, ok = segments.GetCompactionTo(1)
 	assert.True(t, ok)

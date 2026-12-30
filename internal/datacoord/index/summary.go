@@ -17,6 +17,8 @@
 package index
 
 import (
+	"iter"
+
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -24,13 +26,14 @@ import (
 
 func (m *IndexMeta) UsesSegmentSummaries() bool { return m != nil && m.summarySource != nil }
 
-// UseSegmentSummaries runs once during recovery, before metadata is published.
-func (m *IndexMeta) UseSegmentSummaries(source metacache.MetaView) error {
+// UseSegmentSummaries counts the installed segments once during recovery.
+// Only the live view is retained for subsequent lookups.
+func (m *IndexMeta) UseSegmentSummaries(source metacache.MetaView, segments iter.Seq[*datapb.SegmentInfo]) error {
 	if m.summarySource != nil {
 		return nil
 	}
 	m.summarySource = source
-	for _, segment := range source.GetAllSegments() {
+	for segment := range segments {
 		for _, summary := range segment.GetIndexSummaries() {
 			m.taskCounts.adjustSummary(model.SegmentIndexSummaryFromProto(segment, summary), 1)
 		}

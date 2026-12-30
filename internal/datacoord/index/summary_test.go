@@ -72,7 +72,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{SegmentID: 3, CollectionID: 1, PartitionID: 2, IndexID: 10, BuildID: 20, IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}))
 	record, ok := dm.IndexMeta.GetIndexJob(20)
 	require.True(t, ok)
@@ -127,7 +127,7 @@ func TestSummaryModeEmptyCompletionForRetiredSegment(t *testing.T) {
 					ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Dropped, StorageVersion: storage.StorageV3,
 				})))
 			}
-			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 			record := &model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 10, BuildID: 20, IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
 			require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, record))
 			recorder := &indexDataViewRecorder{}
@@ -166,7 +166,7 @@ func TestFinishTaskSummaryModeFallback(t *testing.T) {
 			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 				ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			})))
-			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 			require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
 				CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 10, BuildID: 20,
 				IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
@@ -221,7 +221,7 @@ func TestSummaryModeEmptyCompletionAfterDropIndex(t *testing.T) {
 			require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 				ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			})))
-			require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
+			require.NoError(t, im.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 			record := &model.SegmentIndex{
 				CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 10, BuildID: 20,
 				IndexState: commonpb.IndexState_InProgress,
@@ -257,7 +257,7 @@ func TestSummaryModeRecoveryPublishesStoredIndexSize(t *testing.T) {
 	gauges := metrics.DataCoordStoredIndexFilesSize
 	gauge := gauges.WithLabelValues("", "", "73501")
 	t.Cleanup(func() { gauges.DeleteLabelValues("", "", "73501") })
-	require.NoError(t, im.UseSegmentSummaries(store))
+	require.NoError(t, im.UseSegmentSummaries(store, store.RangeAllSegments))
 	require.Eventually(t, func() bool { return testutil.ToFloat64(gauge) == 4096 }, time.Second, 5*time.Millisecond)
 }
 
@@ -270,7 +270,7 @@ func TestSummaryColumnReplacementRetractsCompletedAndActiveBuilds(t *testing.T) 
 		ManifestPath: packed.MarshalManifestPath(base, 1), ManifestHasIndex: true,
 		IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 100, BuildId: 20, IndexVersion: 1, HasArtifact: true}},
 	})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	// The definition has already been removed; the summary still owns the field identity.
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(t.Context(), &model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 10, BuildID: 21, IndexState: commonpb.IndexState_InProgress}))
 	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).Return(packed.ManifestUpdateResult{
@@ -389,4 +389,73 @@ func TestSummaryOnlyRetirementStagesInventoryAndAccountsAfterCommit(t *testing.T
 	require.Empty(t, dm.IndexMeta.taskCounts.activeSizes)
 	require.NoError(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19))
 	require.EqualValues(t, 0, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
+}
+
+type recoveryStoreWithoutScans struct {
+	metacache.MetaStore
+	t *testing.T
+}
+
+func (s recoveryStoreWithoutScans) GetAllSegments() map[int64]*datapb.SegmentInfo {
+	s.t.Error("recovery rebuilt a full segment map")
+	return nil
+}
+
+func (s recoveryStoreWithoutScans) RangeAllSegments(func(*datapb.SegmentInfo) bool) {
+	s.t.Error("recovery rescanned the installed store")
+}
+
+func TestRecoveryReusesSegmentGroups(t *testing.T) {
+	for _, prefetch := range []bool{true, false} {
+		name := "direct"
+		if prefetch {
+			name = "prefetched"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+			ids := []int64{7, 2, 3} // Collection 2 has no segments.
+			store := recoveryStoreWithoutScans{meta.NewMetaStoreWithCollections(catalog, ids...), t}
+			require.NoError(t, catalog.Update(ctx, metastore.SaveIndex(&model.Index{CollectionID: 7, FieldID: 100, IndexID: 11})))
+			for _, seg := range []*datapb.SegmentInfo{
+				{ID: 1, CollectionID: 7, State: commonpb.SegmentState_Dropped},
+				{
+					ID: 2, CollectionID: 7, State: commonpb.SegmentState_Flushed, CompactionFrom: []int64{1},
+					IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 11, BuildId: 22, SerializedSize: 100}},
+				},
+				{
+					ID: 3, CollectionID: 7, State: commonpb.SegmentState_Flushed,
+					IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 11, BuildId: 33, SerializedSize: 200}},
+				},
+				{ID: 4, CollectionID: 3, State: commonpb.SegmentState_Growing},
+			} {
+				require.NoError(t, catalog.Update(ctx, metastore.AddSegment(seg)...))
+			}
+
+			var read *metacache.RecoveryRead
+			if prefetch {
+				read = store.StartRecoveryRead(ctx, ids)
+				defer read.Wait()
+			}
+			dm := &IndexTestMetas{}
+			loader := LoadIndexTestMetas(catalog, dm)
+			mt, err := meta.NewMetaWithPrefetch(ctx, catalog, nil, store, nil, loader, read)
+			require.NoError(t, err)
+			defer mt.CloseManifestCommitExecutor()
+			children, ok := mt.Segments.GetCompactionTo(1)
+			require.True(t, ok)
+			require.Len(t, children, 1)
+			require.EqualValues(t, 2, children[0].GetID())
+			require.False(t, mt.Segments.GetSegment(4).LastFlushTime.IsZero())
+
+			im := dm.IndexMeta
+			require.EqualValues(t, 2, im.indexTaskCountsSnapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
+			require.EqualValues(t, 300, im.taskCounts.byIndex[[2]int64{7, 11}].size)
+			_, ok = im.completedIndexSummary(2, 22)
+			require.True(t, ok)
+			store.RemoveSegment(2)
+			_, ok = im.completedIndexSummary(2, 22)
+			require.False(t, ok, "subsequent lookups must use the live MetaStore")
+		})
+	}
 }

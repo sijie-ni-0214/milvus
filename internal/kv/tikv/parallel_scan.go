@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	tikvkv "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv"
 
@@ -83,30 +84,122 @@ func (s *txnTiKV) regionBounds(ctx context.Context, start, end []byte) ([][]byte
 	return append(bounds, end), nil
 }
 
-// Later ranges can keep reading while the caller consumes an earlier one.
-// Bound both the payload and slice overhead per worker, including tiny keys.
-const (
-	// Recovery callers can request very large pages. Keep the iterator's
-	// own page small enough to limit read-ahead.
-	maxScanPageSize      = 4096
-	maxScanPrefetchBytes = 16 << 20
-	maxScanPrefetchPairs = 64 << 10
-)
+// Each Region reader can prefetch one page ahead of the ordered consumer.
+const maxScanPageSize = 4096
 
 type scanPair struct {
 	key, value []byte
 }
 
-func (s *txnTiKV) walkRegions(ctx context.Context, bounds [][]byte, pageSize int, fn func([]byte, []byte) error) error {
-	// Regions may be read in a different order than their keys. Pin one
-	// snapshot so a concurrent commit cannot be partially visible.
+// All iterators of a scan must see the same committed data, even when a
+// worker starts a later range after an earlier callback has returned.
+func (s *txnTiKV) scanTimestamp(ctx context.Context) (uint64, error) {
 	ts, err := s.txn.GetTimestamp(ctx)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+			return 0, ctxErr
 		}
-		return merr.WrapErrIoFailedErr(err, "get TiKV snapshot timestamp for parallel scan")
+		return 0, merr.WrapErrIoFailedErr(err, "get TiKV snapshot timestamp for parallel scan")
 	}
+	return ts, nil
+}
+
+// WalkWithPrefixInRanges gives each logical range one ordered callback during
+// recovery. Region readers can prefetch within a range, but never invoke the
+// callback themselves. All ranges and Region readers share one timestamp.
+func (s *txnTiKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bounds []string, pageSize int, fn func(int, []byte, []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	start := []byte(s.GetPath(prefix))
+	points := make([][]byte, 1, len(bounds)+2)
+	points[0] = start
+	for _, bound := range bounds {
+		key := []byte(s.GetPath(bound))
+		if !bytes.HasPrefix(key, start) || bytes.Compare(key, points[len(points)-1]) <= 0 {
+			return merr.WrapErrServiceInternalMsg("invalid range bound %q for prefix %q", bound, prefix)
+		}
+		points = append(points, key)
+	}
+	points = append(points, tikvkv.PrefixNextKey(start))
+
+	count := len(points) - 1
+	scans, ok := recoveringClients.Get(s.txn)
+	recovering := ok && scans.Add(typeutil.LifetimeStateWorking)
+	if recovering {
+		defer scans.Done()
+	}
+	ts, err := s.scanTimestamp(ctx)
+	if err != nil {
+		return err
+	}
+	if pageSize <= 0 {
+		pageSize = s.snapshotScanSize
+	}
+	if recovering {
+		pageSize = 1 + (pageSize-1)/count
+	}
+	pageSize = min(maxScanPageSize, max(2, pageSize))
+
+	walk := func(ctx context.Context, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		visit := func(k, v []byte) error { return fn(i, k, v) }
+		if recovering && s.parallelScanConcurrency > 1 {
+			regions, err := s.regionBounds(ctx, points[i], points[i+1])
+			if err != nil {
+				return err
+			}
+			if len(regions) > 0 {
+				return s.walkRegions(ctx, regions, ts, pageSize, visit)
+			}
+		}
+		snap := s.txn.GetSnapshot(ts)
+		snap.SetScanBatchSize(pageSize)
+		return walkSnapshot(ctx, snap, points[i], points[i+1], visit)
+	}
+	// Explicit range walks still require a pinned revision outside recovery.
+	if !recovering {
+		for i := range count {
+			if err := walk(ctx, i); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+
+	// Cancel only later ranges: a slower earlier range may still return
+	// the first error in key order.
+	contexts := make([]context.Context, count)
+	cancels := make([]context.CancelFunc, count)
+	for i := range contexts {
+		rangeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		contexts[i], cancels[i] = rangeCtx, cancel
+	}
+	errs := make([]error, count)
+	var wg sync.WaitGroup
+	for i, rangeCtx := range contexts {
+		wg.Go(func() {
+			errs[i] = walk(rangeCtx, i)
+			if errs[i] != nil {
+				for _, cancel := range cancels[i+1:] {
+					cancel()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *txnTiKV) walkRegions(ctx context.Context, bounds [][]byte, ts uint64, pageSize int, fn func([]byte, []byte) error) error {
 	if pageSize <= 1 {
 		pageSize = max(2, s.snapshotScanSize)
 	}
@@ -174,11 +267,9 @@ func (s *txnTiKV) scanRegion(ctx context.Context, start, end []byte, ts uint64, 
 			it.Close()
 		}
 	}()
-	var batch []scanPair
-	buffered := 0
 	for {
+		var page []scanPair
 		var err error
-		full := false
 		for range pageSize {
 			if ctx.Err() != nil {
 				break
@@ -191,31 +282,18 @@ func (s *txnTiKV) scanRegion(ctx context.Context, start, end []byte, ts uint64, 
 			if err != nil || !it.Valid() {
 				break
 			}
-			batch = append(batch, scanPair{it.Key(), it.Value()})
-			buffered += len(it.Key()) + len(it.Value())
-			full = buffered >= maxScanPrefetchBytes || len(batch) >= maxScanPrefetchPairs
-			if full {
-				break
-			}
+			page = append(page, scanPair{it.Key(), it.Value()})
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Offer every page immediately. Later ranges can read ahead until
-		// the batch fills. Deliver buffered keys before a later page error.
-		if len(batch) > 0 {
-			if err == nil && it.Valid() && !full {
-				select {
-				case out <- batch:
-				default:
-					continue
-				}
-			} else {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case out <- batch:
-				}
+		// Hand off this page before Next can fetch another. Deliver any
+		// valid keys in a partial page before reporting the iterator error.
+		if len(page) > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case out <- page:
 			}
 		}
 		if err != nil {
@@ -224,7 +302,5 @@ func (s *txnTiKV) scanRegion(ctx context.Context, start, end []byte, ts uint64, 
 		if !it.Valid() {
 			return nil
 		}
-		batch = nil
-		buffered = 0
 	}
 }

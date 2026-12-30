@@ -20,6 +20,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"sort"
@@ -190,17 +191,19 @@ func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager
 
 // NewMetaWithPrefetch accepts catalog records read before DataCoord initialization.
 func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead) (*Meta, error) {
-	// RootCoord has loaded the collection view before DataCoord starts, so
-	// its IDs (Dropping included) drive per-collection loading in both
-	// MetaStore.LoadFromCatalog and indexMeta.
+	// RootCoord's view includes dropping collections. A retry must start
+	// a fresh read because the previous attempt consumed its groups.
 	collectionIDs := metaStore.GetCollectionIDs()
+	if prefetched == nil {
+		prefetched = metaStore.StartRecoveryRead(ctx, collectionIDs)
+		defer prefetched.Wait()
+	}
 
 	var (
 		indexCatalog SegmentIndexCatalog
 		protection   CompactionProtection
 	)
 
-	// Construct meta struct first. MetaStore.LoadFromCatalog runs in parallel with domain meta loading.
 	commitConcurrency := paramtable.Get().DataCoordCfg.ManifestCommitConcurrency.GetAsInt()
 	mt := &Meta{
 		ManifestCommitExecutor:   NewManifestCommitExecutor(commitConcurrency),
@@ -226,37 +229,20 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 		}
 	}()
 
-	g, _ := errgroup.WithContext(ctx)
-
+	var g errgroup.Group
 	g.Go(func() error {
 		var err error
 		indexCatalog, protection, err = loadDomainMetas(ctx, collectionIDs)
 		return err
 	})
 
-	var (
-		scg  map[int64]*model.SegmentChangeGroup
-		stag map[int64]int64
-		sup  map[int64]int64
-	)
-
-	// MetaStore.LoadFromCatalog loads segments + channel checkpoints in parallel with domain meta loading.
 	g.Go(func() error {
-		if prefetched != nil {
-			return metaStore.LoadFromRecovery(ctx, mt.segmentLoadNormalizer(), prefetched)
-		}
-		return metaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
+		return metaStore.LoadFromRecovery(ctx, mt.segmentLoadNormalizer(), prefetched)
 	})
-
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 
-	// Segments entered the store directly, so seed the DataCoord-side state
-	// (compaction relations, per-segment transient state) they skipped.
-	mt.Segments.RebuildFromStore()
-
-	// Install the index catalog and compaction protection after all goroutines complete
 	mt.IndexCatalog = indexCatalog
 	if indexCatalog != nil {
 		indexCatalog.SetCollectionSchemaGetter(func(collectionID UniqueID) *schemapb.CollectionSchema {
@@ -271,21 +257,12 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 		mt.CompactionProtection = protection
 	}
 
-	// Index inventory is recovered from catalog rows and segment summaries in
-	// both write modes. Manifest files are opened only by artifact consumers.
-	if source, ok := mt.IndexCatalog.(interface {
-		UseSegmentSummaries(metacache.MetaView) error
-	}); ok {
-		if err := source.UseSegmentSummaries(mt.MetaStore); err != nil {
-			return nil, err
-		}
+	if err := mt.rebuildSegmentMetadata(prefetched.TakeSegments()); err != nil {
+		return nil, err
 	}
 
-	// Segment change groups load AFTER segments are in memory: the recovery
-	// index build exempts L0 superseded parents, which requires segment levels
-	// (MetaStore must be populated by LoadFromCatalog above).
-	var loadErr error
-	scg, stag, sup, loadErr = mt.loadSegmentChangeGroups(ctx)
+	// Group recovery needs segment levels to exempt L0 superseded parents.
+	scg, stag, sup, loadErr := mt.loadSegmentChangeGroups(ctx)
 	if loadErr != nil {
 		return nil, loadErr
 	}
@@ -296,6 +273,22 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 
 	initialized = true
 	return mt, nil
+}
+
+// Both rebuilds read the same installed protos and populate independent
+// state. Finish both before recovering segment change groups.
+func (m *Meta) rebuildSegmentMetadata(segments iter.Seq[*datapb.SegmentInfo]) error {
+	var rebuild errgroup.Group
+	rebuild.Go(func() error {
+		m.Segments.RebuildFromStore(segments)
+		return nil
+	})
+	if m.IndexCatalog != nil {
+		rebuild.Go(func() error {
+			return m.IndexCatalog.UseSegmentSummaries(m.MetaStore, segments)
+		})
+	}
+	return rebuild.Wait()
 }
 
 // segmentLoadNormalizer prepares each segment read back from the catalog

@@ -20,6 +20,7 @@ import (
 	"context"
 	"reflect"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
@@ -352,20 +353,58 @@ func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, roo
 		return nil, err
 	}
 	for _, segment := range segments {
-		for i, kind := range binlogKinds {
-			if len(kind.get(segment)) == 0 {
-				kind.set(segment, logs[i][segment.GetID()])
-			}
-			if err := binlog.CompressFieldBinlogs(kind.get(segment)); err != nil {
-				return nil, err
-			}
+		if err := restoreSegmentLogs(segment, logs, rootPath); err != nil {
+			return nil, err
 		}
-		// Restore full paths for text index logs (compatible with old
-		// versions).
-		metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-			segment.GetTextStatsLogs())
 	}
 	return segments, nil
+}
+
+// ScanSegmentsForRecovery fills one slot per collection. If any target has
+// separate binlogs it returns false before filling any slots, so the caller
+// can use ListSegments to join all five inputs per collection.
+func ScanSegmentsForRecovery(ctx context.Context, scanner CollectionScanner, scan *CollectionScan, rootPath string, segments [][]*datapb.SegmentInfo) (bool, error) {
+	found := errors.New("found separate binlogs")
+	g, gctx := errgroup.WithContext(ctx)
+	for _, kind := range binlogKinds {
+		g.Go(func() error {
+			// Stop at the first matching key, before decoding even one field.
+			return scanner.WalkCollections(gctx, kind.t, scan, func() error { return found }, nil)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		if errors.Is(err, found) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	empty := make([]map[int64][]*datapb.FieldBinlog, len(binlogKinds))
+	err := scanner.WalkCollections(ctx, SegmentType, scan, nil, func(slot int, record any) error {
+		segment := record.(*datapb.SegmentInfo)
+		if err := restoreSegmentLogs(segment, empty, rootPath); err != nil {
+			return err
+		}
+		segments[slot] = append(segments[slot], segment)
+		return nil
+	})
+	return true, err
+}
+
+func restoreSegmentLogs(segment *datapb.SegmentInfo, logs []map[int64][]*datapb.FieldBinlog, rootPath string) error {
+	for i, kind := range binlogKinds {
+		if len(kind.get(segment)) == 0 {
+			kind.set(segment, logs[i][segment.GetID()])
+		}
+		if err := binlog.CompressFieldBinlogs(kind.get(segment)); err != nil {
+			return err
+		}
+	}
+	// Restore full paths for text index logs (compatible with old
+	// versions).
+	metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
+		segment.GetTextStatsLogs())
+	return nil
 }
 
 // BinlogsIncrement is the binlog change of one segment to persist: the

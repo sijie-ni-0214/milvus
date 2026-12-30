@@ -150,7 +150,10 @@ var (
 )
 
 // implementation assertion
-var _ kv.MetaKv = (*txnTiKV)(nil)
+var (
+	_ kv.MetaKv      = (*txnTiKV)(nil)
+	_ kv.RangeWalker = (*txnTiKV)(nil)
+)
 
 // txnTiKV implements MetaKv and TxnKV interface. It supports processing multiple kvs within one transaction.
 type txnTiKV struct {
@@ -780,14 +783,24 @@ func (kv *txnTiKV) scanPrefix(ctx context.Context, prefix string, pageSize int, 
 		// Recovery may have finished while PD was locating the ranges.
 		if len(bounds) != 0 && scans.Add(typeutil.LifetimeStateWorking) {
 			defer scans.Done()
-			return kv.walkRegions(ctx, bounds, pageSize, fn)
+			ts, err := kv.scanTimestamp(ctx)
+			if err != nil {
+				return err
+			}
+			return kv.walkRegions(ctx, bounds, ts, pageSize, fn)
 		}
 	}
 
-	snap := getSnapshot(kv.txn, pageSize)
+	return walkSnapshot(ctx, getSnapshot(kv.txn, pageSize), start, end, fn)
+}
+
+func walkSnapshot(ctx context.Context, snap *txnsnapshot.KVSnapshot, start, end []byte, fn func([]byte, []byte) error) error {
 	iter, err := snap.Iter(start, end)
 	if err != nil {
-		return merr.WrapErrIoFailedErr(err, "start TiKV scan for %q", prefix)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return merr.WrapErrIoFailedErr(err, "start TiKV scan for %q", start)
 	}
 	defer iter.Close()
 	for iter.Valid() {
@@ -797,8 +810,15 @@ func (kv *txnTiKV) scanPrefix(ctx context.Context, prefix string, pageSize int, 
 		if err := fn(iter.Key(), decodeValue(iter.Value())); err != nil {
 			return err
 		}
+		// Next can start another RPC with the SDK's own context.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := iter.Next(); err != nil {
-			return merr.WrapErrIoFailedErr(err, "advance TiKV scan for %q", prefix)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return merr.WrapErrIoFailedErr(err, "advance TiKV scan for %q", start)
 		}
 	}
 	return ctx.Err()

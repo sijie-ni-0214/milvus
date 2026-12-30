@@ -52,12 +52,17 @@ func (c *scanTestClient) SendRequest(ctx context.Context, addr string, req *tikv
 
 func newScanStore(t *testing.T, hook func(*kvrpcpb.ScanRequest) *tikvrpc.Response) *txnTiKV {
 	t.Helper()
-	client, cluster, pd, err := testutils.NewMockTiKV("", nil)
-	require.NoError(t, err)
 	var splits [][]byte
 	for i := 1; i < 10; i++ {
 		splits = append(splits, []byte(fmt.Sprintf("root/p/%d", i)))
 	}
+	return newScanStoreWithSplits(t, splits, hook)
+}
+
+func newScanStoreWithSplits(t *testing.T, splits [][]byte, hook func(*kvrpcpb.ScanRequest) *tikvrpc.Response) *txnTiKV {
+	t.Helper()
+	client, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
 	testutils.BootstrapWithMultiRegions(cluster, splits...)
 	store, err := tikv.NewTestTiKVStore(client, pd, func(c tikv.Client) tikv.Client {
 		return &scanTestClient{Client: c, hook: hook}
@@ -251,31 +256,50 @@ func TestParallelScanTimestampFailure(t *testing.T) {
 	require.Zero(t, scans.Load())
 }
 
-func TestParallelScanReadsAheadOfSlowConsumer(t *testing.T) {
-	// The consumer pauses on range 0. Range 1 must still fetch its second
-	// page, even though it cannot deliver the first page yet.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func TestParallelScanPrefetchesOnePage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	firstPage := make(chan struct{})
 	secondPage := make(chan struct{})
-	var once sync.Once
 	s := newRecoveryScanStore(t, func(req *kvrpcpb.ScanRequest) *tikvrpc.Response {
-		if k := string(req.StartKey); k > "root/p/1" && k < "root/p/2" {
-			once.Do(func() { close(secondPage) })
+		k := string(req.StartKey)
+		switch {
+		case k == "root/p/1":
+			close(firstPage)
+		case k > "root/p/1" && k < "root/p/2":
+			close(secondPage)
 		}
 		return nil
 	})
+	s.parallelScanConcurrency = 2
 	seedScanStore(t, s, map[string]string{
 		"p/0": "a", "p/1": "b", "p/1a": "c", "p/1b": "d",
 	})
 	var got []string
 	err := s.WalkWithPrefix(ctx, "p/", 2, func(_, value []byte) error {
 		got = append(got, string(value))
-		select {
-		case <-secondPage:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
+		switch string(value) {
+		case "a":
+			// Region 1 may fetch [b,c] but cannot hand it off yet.
+			select {
+			case <-firstPage:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-secondPage:
+				t.Error("fetched a second page before the first was accepted")
+			case <-time.After(50 * time.Millisecond):
+			}
+		case "b":
+			// Once [b,c] has been accepted, fetching [d] may overlap decoding.
+			select {
+			case <-secondPage:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"a", "b", "c", "d"}, got)
@@ -417,7 +441,9 @@ func TestParallelScanStaleRegionBounds(t *testing.T) {
 		"p/0": "a", "p/1": "b", "p/4": "c", "p/4a": "d", "p/4b": "e", "p/9": "f", "p0": "outside",
 	})
 	var keys []string
-	err := s.walkRegions(ctx, [][]byte{[]byte("root/p/"), []byte("root/p/4a"), []byte("root/p0")}, 2, func(k, v []byte) error {
+	ts, err := s.scanTimestamp(ctx)
+	require.NoError(t, err)
+	err = s.walkRegions(ctx, [][]byte{[]byte("root/p/"), []byte("root/p/4a"), []byte("root/p0")}, ts, 2, func(k, v []byte) error {
 		keys = append(keys, string(k))
 		return nil
 	})
@@ -554,4 +580,251 @@ func TestParallelScanOutsideRecoveryStopsWithoutPrefetch(t *testing.T) {
 	require.Equal(t, []string{"root/p/0"}, got)
 	require.Zero(t, lookup.Times())
 	require.EqualValues(t, 1, scans.Load())
+}
+
+func TestRangeWalkSharedSnapshotAndOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	updated := make(chan struct{})
+	var mu sync.Mutex
+	var versions []uint64
+	s := newRecoveryScanStore(t, func(req *kvrpcpb.ScanRequest) *tikvrpc.Response {
+		// Delay the last logical range until the first callback has written
+		// a new version. Its Region readers must still use the original TS.
+		if string(req.StartKey) == "root/p/8" {
+			select {
+			case <-updated:
+			case <-ctx.Done():
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		versions = append(versions, req.Version)
+		return nil
+	})
+	s.parallelScanConcurrency = 2
+	seedScanStore(t, s, map[string]string{
+		"p": "outside", "p/1": "a", "p/1a": "", "p/1b": "b", "p/1c": "c",
+		"p/3": "d", "p/8": "old", "p0": "outside",
+	})
+	// One cut inside a Region, one empty range, and a range spanning Regions.
+	bounds := []string{"p/1a", "p/4", "p/8"}
+	got := make([][]string, len(bounds)+1)
+	err := kv.WalkWithPrefixInRanges(ctx, s, "p/", bounds, 2, func(i int, key, value []byte) error {
+		got[i] = append(got[i], string(key)+"="+string(value))
+		if i == 0 {
+			defer close(updated)
+			return s.Save(ctx, "p/8", "new")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]string{
+		{"root/p/1=a"}, {"root/p/1a=", "root/p/1b=b", "root/p/1c=c", "root/p/3=d"}, nil, {"root/p/8=old"},
+	}, got)
+	require.NotEmpty(t, versions)
+	require.NotEqual(t, MaxSnapshotTS, versions[0])
+	for _, version := range versions {
+		require.Equal(t, versions[0], version)
+	}
+}
+
+func TestRangeWalkRegionConcurrency(t *testing.T) {
+	// Five Regions per range: four must be able to read at once, and the
+	// fifth must wait for a reader in its own range to become free.
+	const ranges, readers, regions = 8, 4, 5
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var splits [][]byte
+	var bounds, firstWave []string
+	data := make(map[string]string)
+	want := make([][]string, ranges)
+	for i := range ranges * regions {
+		key := fmt.Sprintf("p/%02d", i)
+		data[key] = key
+		want[i/regions] = append(want[i/regions], key)
+		if i > 0 {
+			splits = append(splits, []byte("root/"+key))
+			if i%regions == 0 {
+				bounds = append(bounds, key)
+			}
+		}
+		if i%regions < readers {
+			firstWave = append(firstWave, "root/"+key)
+		}
+	}
+	firstWave[0] = "root/p/"
+
+	entered := make(chan string, ranges*regions)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	versions := make(map[uint64]int)
+	s := newScanStoreWithSplits(t, splits, func(req *kvrpcpb.ScanRequest) *tikvrpc.Response {
+		mu.Lock()
+		versions[req.Version]++
+		mu.Unlock()
+		entered <- string(req.StartKey)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	})
+	s.parallelScanConcurrency = readers
+	t.Cleanup(BeginRecovery(s.txn))
+	seedScanStore(t, s, data)
+	got := make([][]string, ranges)
+	done := make(chan error, 1)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	wg.Go(func() {
+		done <- s.WalkWithPrefixInRanges(ctx, "p/", bounds, 100000, func(i int, _, value []byte) error {
+			got[i] = append(got[i], string(value))
+			return nil
+		})
+	})
+	var starts []string
+	for range ranges * readers {
+		select {
+		case key := <-entered:
+			starts = append(starts, key)
+		case err := <-done:
+			t.Fatalf("scan finished before all readers started: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("only %d Region reads started", len(starts))
+		}
+	}
+	require.ElementsMatch(t, firstWave, starts)
+	select {
+	case key := <-entered:
+		t.Fatalf("unexpected extra Region reader at %s", key)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	require.NoError(t, <-done)
+	require.Equal(t, want, got)
+	require.Len(t, versions, 1)
+	require.NotContains(t, versions, MaxSnapshotTS)
+}
+
+func TestRangeWalkConcurrencyAndDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := newScanStore(t, nil)
+	s.parallelScanConcurrency = 2
+	seedScanStore(t, s, map[string]string{"p/0": "a", "p/2": "b", "p/4": "c", "p/7": "d"})
+	finish := BeginRecovery(s.txn)
+	started := make(chan int, 4)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- s.WalkWithPrefixInRanges(ctx, "p/", []string{"p/2", "p/4", "p/7"}, 8, func(i int, _, _ []byte) error {
+			started <- i
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	// The Region read limit does not serialize the four range callbacks.
+	var got []int
+	for range 4 {
+		select {
+		case i := <-started:
+			got = append(got, i)
+		case <-ctx.Done():
+			t.Fatal("range callback did not start")
+		}
+	}
+	require.ElementsMatch(t, []int{0, 1, 2, 3}, got)
+	drained := make(chan struct{})
+	go func() { finish(); close(drained) }()
+	require.Eventually(t, func() bool { return !recoveringClients.Contain(s.txn) }, time.Second, time.Millisecond)
+	select {
+	case <-drained:
+		t.Fatal("recovery did not wait for all range callbacks")
+	default:
+	}
+	close(release)
+	require.NoError(t, <-done)
+	<-drained
+}
+
+func TestRangeWalkErrorOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := newRecoveryScanStore(t, nil)
+	s.parallelScanConcurrency = 2
+	seedScanStore(t, s, map[string]string{"p/0": "a", "p/2": "b"})
+	later := make(chan struct{})
+	err := s.WalkWithPrefixInRanges(ctx, "p/", []string{"p/2"}, 2, func(i int, _, _ []byte) error {
+		if i == 0 {
+			select {
+			case <-later:
+				return merr.ErrServiceNotReady
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		close(later)
+		return merr.ErrServiceUnavailable
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
+func TestRangeWalkBoundsAndCancellation(t *testing.T) {
+	var version atomic.Uint64
+	var scans atomic.Int32
+	s := newScanStore(t, func(req *kvrpcpb.ScanRequest) *tikvrpc.Response {
+		scans.Add(1)
+		version.Store(req.Version)
+		return nil
+	})
+	seedScanStore(t, s, map[string]string{"p/0": "a", "p/1": "b"})
+	visit := func(int, []byte, []byte) error { return nil }
+	for _, bounds := range [][]string{{"p/"}, {"q/"}, {"p/1", "p/1"}, {"p/2", "p/1"}} {
+		require.ErrorIs(t, s.WalkWithPrefixInRanges(t.Context(), "p/", bounds, 0, visit), merr.ErrServiceInternal)
+	}
+	require.Zero(t, version.Load())
+	// Without cuts, nil means ordinary Walk and a non-nil empty slice
+	// explicitly requests a single pinned revision.
+	require.NoError(t, kv.WalkWithPrefixInRanges(t.Context(), s, "p/", nil, 2, visit))
+	require.Equal(t, MaxSnapshotTS, version.Load())
+	require.NoError(t, kv.WalkWithPrefixInRanges(t.Context(), s, "p/", []string{}, 2, visit))
+	require.NotEqual(t, MaxSnapshotTS, version.Load())
+
+	// Outside recovery, even explicit ranges are read sequentially.
+	scans.Store(0)
+	stop := func(int, []byte, []byte) error { return merr.ErrServiceNotReady }
+	err := s.WalkWithPrefixInRanges(t.Context(), "p/", []string{"p/1"}, 2, stop)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.EqualValues(t, 1, scans.Load())
+
+	// With one range and no prefetch, cancellation must stop the iterator
+	// before Next issues a second RPC.
+	scans.Store(0)
+	t.Cleanup(BeginRecovery(s.txn))
+	s.parallelScanConcurrency = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = s.WalkWithPrefixInRanges(ctx, "p/", []string{}, 0, func(int, []byte, []byte) error {
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 1, scans.Load())
+
+	// Cancel with Region prefetchers active in both ranges.
+	s.parallelScanConcurrency = 2
+	ctx, cancelScan := context.WithCancel(t.Context())
+	defer cancelScan()
+	err = s.WalkWithPrefixInRanges(ctx, "p/", []string{"p/5"}, 2, func(int, []byte, []byte) error {
+		cancelScan()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
 }

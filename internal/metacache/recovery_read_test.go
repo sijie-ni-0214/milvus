@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -33,11 +32,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	tikvkv "github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metastore"
+	dccatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tikv"
 )
 
 func expectListSegmentsCtx(catalog *mocks.GenericCatalog, collID any, fn func(context.Context, int64) ([]*datapb.SegmentInfo, error)) *mock.Call {
@@ -77,29 +79,9 @@ func decodedCollectionSegment(t *testing.T, collID, segID int64, ch string) *dat
 	return seg
 }
 
-func TestRecoveryRead_BoundedBackpressure(t *testing.T) {
+func TestRecoveryRead_PrefetchesAllCollectionsBeforeNormalization(t *testing.T) {
 	withReadConcurrency(t, "2")
-
-	const numCollections = 6
-	collectionIDs := make([]int64, 0, numCollections)
-	for id := int64(1); id <= numCollections; id++ {
-		collectionIDs = append(collectionIDs, id)
-	}
-
-	listed := make(chan int64, numCollections)
-	var (
-		inFlightUnnormalized atomic.Int32
-		maxUnnormalized      atomic.Int32
-		listStarted          atomic.Int32
-	)
-	recordMax := func(cur int32) {
-		for {
-			prev := maxUnnormalized.Load()
-			if cur <= prev || maxUnnormalized.CompareAndSwap(prev, cur) {
-				return
-			}
-		}
-	}
+	collectionIDs := []int64{1, 2, 3, 4, 5, 6}
 
 	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(
@@ -108,40 +90,22 @@ func TestRecoveryRead_BoundedBackpressure(t *testing.T) {
 		}), nil,
 	).Once()
 	expectListSegmentsCtx(catalog, mock.Anything, func(_ context.Context, collID int64) ([]*datapb.SegmentInfo, error) {
-		listStarted.Add(1)
-		recordMax(inFlightUnnormalized.Add(1))
 		ch := fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", collID)
 		seg := decodedCollectionSegment(t, collID, collID*10, ch)
-		listed <- collID
 		return []*datapb.SegmentInfo{seg}, nil
-	}).Times(numCollections)
+	}).Times(len(collectionIDs))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	read := StartRecoveryRead(ctx, catalog, "", collectionIDs)
-	t.Cleanup(func() {
-		cancel()
-		read.Wait()
-	})
+	defer read.Wait()
 
-	// Wait for the bounded capacity (2 collections) to fill with no consumer yet.
-	for range 2 {
-		select {
-		case <-listed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for initial bounded prefetch reads")
-		}
+	// RootCoord has not supplied the collection schemas yet.
+	require.NoError(t, read.await(ctx))
+	for slot, id := range collectionIDs {
+		require.Len(t, read.segments[slot], 1)
+		require.Equal(t, id, read.segments[slot][0].GetCollectionID())
 	}
-
-	// Backpressure must pause further catalog reads while no consumer drains the stream.
-	select {
-	case extra := <-listed:
-		t.Fatalf("expected backpressure after 2 collections, but collection %d was also prefetched", extra)
-	case <-time.After(100 * time.Millisecond):
-	}
-	assert.Equal(t, int32(2), listStarted.Load())
-	assert.Equal(t, 2, len(read.records))
 
 	store := NewMetaStore(catalog)
 	for _, collID := range collectionIDs {
@@ -153,15 +117,7 @@ func TestRecoveryRead_BoundedBackpressure(t *testing.T) {
 		})
 	}
 
-	err := store.LoadFromRecovery(ctx, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
-		inFlightUnnormalized.Add(-1)
-		return seg, nil
-	}, read)
-	require.NoError(t, err)
-
-	assert.Equal(t, int32(numCollections), listStarted.Load())
-	assert.LessOrEqual(t, maxUnnormalized.Load(), int32(2), "unnormalized collections must stay bounded by ReadConcurrency")
-
+	require.NoError(t, store.LoadFromRecovery(ctx, nil, read))
 	for _, collID := range collectionIDs {
 		seg, ok := store.GetSegment(collID * 10)
 		require.True(t, ok)
@@ -171,108 +127,85 @@ func TestRecoveryRead_BoundedBackpressure(t *testing.T) {
 	assert.EqualValues(t, 100, store.GetChannelCheckpoint("ch-1").GetTimestamp())
 }
 
-func TestRecoveryRead_StreamsNormalizationBeforeAllReadsComplete(t *testing.T) {
+func TestRecoveryRead_WaitsForAllCollectionsBeforeNormalization(t *testing.T) {
 	withReadConcurrency(t, "2")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(mocks.ChannelCheckpointsResult(nil), nil).Once()
 
-	ch1 := strings.Clone("by-dev-rootcoord-dml_0_1v0")
-	ch2 := strings.Clone("by-dev-rootcoord-dml_0_2v0")
-	ch3 := strings.Clone("by-dev-rootcoord-dml_0_3v0")
-
-	seg1 := decodedCollectionSegment(t, 1, 10, ch1)
-	seg2 := decodedCollectionSegment(t, 2, 20, ch2)
-	seg3 := decodedCollectionSegment(t, 3, 30, ch3)
-
+	// The first worker finishes collection 1 while collection 2 is blocked.
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
-	coll3ListedWhileSlowBlocked := make(chan struct{})
-
-	catalog := mocks.NewGenericCatalog(t)
-	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(
-		mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{}), nil,
-	).Once()
-	mocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{seg1}, nil).Once()
+	ch := strings.Clone("by-dev-rootcoord-dml_0_1v0")
+	seg := decodedCollectionSegment(t, 1, 10, ch)
+	mocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{seg}, nil).Once()
 	expectListSegmentsCtx(catalog, int64(2), func(ctx context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
 		close(slowStarted)
 		select {
 		case <-releaseSlow:
-			return []*datapb.SegmentInfo{seg2}, nil
+			return []*datapb.SegmentInfo{{ID: 20, CollectionID: 2}}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}).Once()
-	expectListSegmentsCtx(catalog, int64(3), func(_ context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
-		// Collection 3 can only be scheduled once collection 1's normalization
-		// completed and released its permit, while collection 2 is still blocked.
-		assert.Equal(t, map[int64]int64{102: 3}, seg1.GetStats().GetNullCounts(),
-			"collection 1 must already be pruned before collection 2 finishes reading")
-		assert.Same(t, unsafe.StringData(ch1), unsafe.StringData(seg1.GetInsertChannel()),
-			"collection 1 channel string must already be normalized")
-		close(coll3ListedWhileSlowBlocked)
-		return []*datapb.SegmentInfo{seg3}, nil
-	}).Once()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	read := StartRecoveryRead(ctx, catalog, "", []int64{1, 2, 3})
-	t.Cleanup(func() {
-		cancel()
-		read.Wait()
-	})
-
+	store := NewMetaStore(catalog)
+	collectionsOf(store).Put(&CollectionInfo{ID: 1, Schema: fullNullCountsSchema(), VChannelNames: []string{ch}})
+	read := store.StartRecoveryRead(ctx, []int64{1, 2})
+	defer read.Wait()
 	select {
 	case <-slowStarted:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 		t.Fatal("slow collection read did not start")
 	}
 
-	store := NewMetaStore(catalog)
-	collectionsOf(store).Put(&CollectionInfo{ID: 1, Schema: fullNullCountsSchema(), VChannelNames: []string{ch1}})
-	collectionsOf(store).Put(&CollectionInfo{ID: 2, Schema: fullNullCountsSchema(), VChannelNames: []string{ch2}})
-	collectionsOf(store).Put(&CollectionInfo{ID: 3, Schema: fullNullCountsSchema(), VChannelNames: []string{ch3}})
-
-	normalizedIDs := make(chan int64, 3)
-	loadDone := conc.Go(func() (struct{}, error) {
-		return struct{}{}, store.LoadFromRecovery(ctx, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
-			normalizedIDs <- seg.GetCollectionID()
-			return seg, nil
+	normalized := make(chan int64, 2)
+	finishNormalization := make(chan struct{})
+	load := conc.Go(func() (struct{}, error) {
+		return struct{}{}, store.LoadFromRecovery(ctx, func(s *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+			normalized <- s.GetCollectionID()
+			select {
+			case <-finishNormalization:
+				return s, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}, read)
 	})
-
-	// Collection 1 and collection 3 must both stream through normalization while collection 2 is still blocked.
 	select {
-	case <-coll3ListedWhileSlowBlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("collection 1 was not normalized and collection 3 was not fetched while collection 2 was still blocked")
+	case id := <-normalized:
+		cancel()
+		t.Fatalf("normalized collection %d before all reads completed", id)
+	case <-time.After(50 * time.Millisecond):
 	}
-
-	gotBeforeSlow := make([]int64, 0, 2)
+	close(releaseSlow)
+	// Both workers can normalize concurrently, but neither can publish yet.
+	var started []int64
 	for range 2 {
 		select {
-		case id := <-normalizedIDs:
-			gotBeforeSlow = append(gotBeforeSlow, id)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for streaming normalization of fast collections")
+		case id := <-normalized:
+			started = append(started, id)
+		case <-ctx.Done():
+			t.Fatal("normalization workers did not start")
 		}
 	}
-	assert.ElementsMatch(t, []int64{1, 3}, gotBeforeSlow)
-
-	close(releaseSlow)
-	_, err := loadDone.Await()
-	require.NoError(t, err)
-
-	for _, segID := range []int64{10, 20, 30} {
-		got, ok := store.GetSegment(segID)
-		require.True(t, ok)
-		assert.Equal(t, map[int64]int64{102: 3}, got.GetStats().GetNullCounts())
-	}
+	require.ElementsMatch(t, []int64{1, 2}, started)
+	require.Empty(t, store.GetAllSegments())
+	visible := store.(*metaStore).segments.Load()
+	close(finishNormalization)
+	require.NoError(t, load.Err())
+	require.Zero(t, visible.len(), "installation must not populate the previously visible table")
+	assert.Same(t, unsafe.StringData(ch), unsafe.StringData(seg.GetInsertChannel()))
+	assert.Equal(t, map[int64]int64{102: 3}, seg.GetStats().GetNullCounts())
+	require.Len(t, store.GetAllSegments(), 2)
 }
 
 func TestRecoveryRead_CancelAndWaitWithoutConsumer(t *testing.T) {
 	withReadConcurrency(t, "2")
 
-	listed := make(chan int64, 5)
-	var listCount atomic.Int32
+	started := make(chan struct{}, 2)
 	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
@@ -280,20 +213,20 @@ func TestRecoveryRead_CancelAndWaitWithoutConsumer(t *testing.T) {
 			return metastore.ListResult{}, ctx.Err()
 		},
 	).Once()
-	expectListSegmentsCtx(catalog, mock.Anything, func(_ context.Context, collID int64) ([]*datapb.SegmentInfo, error) {
-		listCount.Add(1)
-		listed <- collID
-		return nil, nil
+	expectListSegmentsCtx(catalog, mock.Anything, func(ctx context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}).Times(2)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	read := StartRecoveryRead(ctx, catalog, "", []int64{1, 2, 3, 4, 5})
-
 	for range 2 {
 		select {
-		case <-listed:
+		case <-started:
 		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for bounded reads")
+			t.Fatal("segment reads did not start")
 		}
 	}
 
@@ -307,134 +240,106 @@ func TestRecoveryRead_CancelAndWaitWithoutConsumer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RecoveryRead.Wait deadlocked after cancel without consumer")
 	}
-	assert.Equal(t, int32(2), listCount.Load())
+	require.ErrorIs(t, read.done.Err(), context.Canceled)
 }
 
-func TestRecoveryRead_NormalizerErrorAbortsProducerWithoutDeadlock(t *testing.T) {
-	withReadConcurrency(t, "2")
-
-	normErr := errors.New("bad segment")
-	slowStarted := make(chan struct{})
-
+func TestRecoveryRead_NormalizerErrorDoesNotInstallPartialResults(t *testing.T) {
+	withReadConcurrency(t, "1")
 	catalog := mocks.NewGenericCatalog(t)
-	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
-			<-ctx.Done()
-			return metastore.ListResult{}, ctx.Err()
-		},
-	).Once()
-	mocks.ExpectListSegments(catalog, int64(1),
-		[]*datapb.SegmentInfo{{ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed}}, nil,
-	).Once()
-	expectListSegmentsCtx(catalog, int64(2), func(ctx context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
-		close(slowStarted)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}).Once()
-
-	// Intentionally pass an uncanceled background context to StartRecoveryRead:
-	// LoadFromRecovery must abort the RecoveryRead itself on normalizer failure.
-	read := StartRecoveryRead(context.Background(), catalog, "", []int64{1, 2, 3, 4, 5})
-
-	select {
-	case <-slowStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("collection 2 read did not start")
-	}
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{"ch-1": {Timestamp: 42}}), nil).Twice()
+	ids := []int64{2, 1}
+	expectListSegmentsCtx(catalog, mock.Anything, func(_ context.Context, id int64) ([]*datapb.SegmentInfo, error) {
+		return []*datapb.SegmentInfo{{ID: id * 10, CollectionID: id, State: commonpb.SegmentState_Flushed}}, nil
+	}).Times(2 * len(ids))
 
 	store := NewMetaStore(catalog)
-	err := store.LoadFromRecovery(context.Background(), func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
-		return nil, normErr
+	read := store.StartRecoveryRead(t.Context(), ids)
+	defer read.Wait()
+	normErr := errors.New("bad segment")
+	var normalized []int64
+	err := store.LoadFromRecovery(t.Context(), func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+		normalized = append(normalized, seg.GetCollectionID())
+		if seg.GetCollectionID() == 1 {
+			return nil, normErr
+		}
+		return seg, nil
 	}, read)
 	require.ErrorIs(t, err, normErr)
-	assert.Empty(t, store.GetAllSegments(), "failed load must not install segments")
-	assert.Empty(t, store.GetChannelCheckpoints(), "failed load must not install checkpoints")
+	require.Equal(t, ids, normalized)
+	require.Empty(t, store.GetAllSegments())
+	require.Empty(t, store.GetChannelCheckpoints())
 
-	waited := conc.Go(func() (struct{}, error) {
-		read.Wait()
-		return struct{}{}, nil
-	})
-	select {
-	case <-waited.Inner():
-	case <-time.After(5 * time.Second):
-		t.Fatal("RecoveryRead.Wait deadlocked after normalizer error")
-	}
-
-	// Verify retrying on the same MetaStore via LoadFromCatalog still works.
-	retryCatalog := mocks.NewGenericCatalog(t)
-	mocks.ExpectListSegments(retryCatalog, int64(1),
-		[]*datapb.SegmentInfo{{ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed}}, nil,
-	).Once()
-	retryCatalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(
-		mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{"ch-1": {Timestamp: 42}}), nil,
-	).Once()
-	store.(*metaStore).catalog = retryCatalog
-
-	require.NoError(t, store.LoadFromCatalog(context.Background(), []int64{1}, nil))
-	_, ok := store.GetSegment(10)
-	require.True(t, ok)
-	assert.EqualValues(t, 42, store.GetChannelCheckpoint("ch-1").GetTimestamp())
+	// A retry without prefetch uses the same normalization and install path.
+	require.NoError(t, store.LoadFromCatalog(t.Context(), ids, nil))
+	require.Len(t, store.GetAllSegments(), len(ids))
+	require.EqualValues(t, 42, store.GetChannelCheckpoint("ch-1").GetTimestamp())
 }
 
-func TestRecoveryRead_ConsumerCancelAbortsProducerWithoutDeadlock(t *testing.T) {
-	withReadConcurrency(t, "2")
-
-	inNormalizer := make(chan struct{})
-	slowStarted := make(chan struct{})
-
+func TestRecoveryRead_CancelWhileWaitingForReads(t *testing.T) {
+	started := make(chan struct{})
 	catalog := mocks.NewGenericCatalog(t)
-	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
-			<-ctx.Done()
-			return metastore.ListResult{}, ctx.Err()
-		},
-	).Once()
-	mocks.ExpectListSegments(catalog, int64(1),
-		[]*datapb.SegmentInfo{{ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed}}, nil,
-	).Once()
-	expectListSegmentsCtx(catalog, int64(2), func(ctx context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
-		close(slowStarted)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(mocks.ChannelCheckpointsResult(nil), nil).Once()
+	expectListSegmentsCtx(catalog, int64(1), func(ctx context.Context, _ int64) ([]*datapb.SegmentInfo, error) {
+		close(started)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}).Once()
 
-	read := StartRecoveryRead(context.Background(), catalog, "", []int64{1, 2, 3, 4})
-
-	select {
-	case <-slowStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("collection 2 read did not start")
-	}
-
-	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRead()
 	store := NewMetaStore(catalog)
-	loadDone := conc.Go(func() (struct{}, error) {
-		return struct{}{}, store.LoadFromRecovery(consumerCtx, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
-			close(inNormalizer)
-			<-consumerCtx.Done()
-			return nil, consumerCtx.Err()
-		}, read)
+	read := store.StartRecoveryRead(readCtx, []int64{1})
+	defer read.Wait()
+	loadCtx, cancelLoad := context.WithCancel(context.Background())
+	defer cancelLoad()
+	load := conc.Go(func() (struct{}, error) {
+		return struct{}{}, store.LoadFromRecovery(loadCtx, nil, read)
 	})
-
 	select {
-	case <-inNormalizer:
-	case <-time.After(5 * time.Second):
-		t.Fatal("consumer did not reach normalizer")
+	case <-started:
+	case <-readCtx.Done():
+		t.Fatal("segment read did not start")
 	}
-	cancelConsumer()
+	cancelLoad()
+	require.ErrorIs(t, load.Err(), context.Canceled)
+	require.ErrorIs(t, read.done.Err(), context.Canceled)
+	require.NoError(t, readCtx.Err())
+	require.Empty(t, store.GetAllSegments())
+}
 
-	_, err := loadDone.Await()
+func TestRecoveryRead_CheckpointErrorSkipsNormalization(t *testing.T) {
+	catalog := mocks.NewGenericCatalog(t)
+	checkpointErr := errors.New("checkpoint read failed")
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(metastore.ListResult{}, checkpointErr).Once()
+	mocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{{ID: 10, CollectionID: 1}}, nil).Maybe()
+	store := NewMetaStore(catalog)
+	err := store.LoadFromCatalog(t.Context(), []int64{1}, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+		t.Error("unexpected normalization after failed checkpoint read")
+		return seg, nil
+	})
+	require.ErrorIs(t, err, checkpointErr)
+	require.Empty(t, store.GetAllSegments())
+	require.Empty(t, store.GetChannelCheckpoints())
+}
+
+func TestRecoveryRead_CancelDuringNormalization(t *testing.T) {
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{{ID: 10, CollectionID: 1}}, nil).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(mocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{"ch-1": {Timestamp: 42}}), nil).Once()
+	store := NewMetaStore(catalog)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := store.LoadFromCatalog(ctx, []int64{1}, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+		cancel()
+		return seg, nil
+	})
 	require.ErrorIs(t, err, context.Canceled)
-
-	waited := conc.Go(func() (struct{}, error) {
-		read.Wait()
-		return struct{}{}, nil
-	})
-	select {
-	case <-waited.Inner():
-	case <-time.After(5 * time.Second):
-		t.Fatal("RecoveryRead.Wait deadlocked after consumer cancellation")
-	}
+	require.Empty(t, store.GetAllSegments())
+	require.Empty(t, store.GetChannelCheckpoints())
 }
 
 func TestRecoveryRead_CatalogErrorPropagates(t *testing.T) {
@@ -492,4 +397,89 @@ func TestRecoveryRead_PreservesChunkManagerRootPath(t *testing.T) {
 	files := seg.GetTextStatsLogs()[101].GetFiles()
 	require.Len(t, files, 1)
 	assert.True(t, strings.HasPrefix(files[0], "test-root/"), "expected text log path under test-root, got %q", files[0])
+}
+
+func TestRecoveryRead_PrefetchesAllRangesBeforeNormalization(t *testing.T) {
+	withReadConcurrency(t, "32")
+	ranges := &paramtable.Get().MetaStoreCfg.ParallelScanRanges
+	defer ranges.SwapTempValue(ranges.SwapTempValue("8"))
+
+	client := tikv.SetupLocalTxn()
+	defer client.Close()
+	defer tikvkv.BeginRecovery(client)()
+	const root = "test/meta/prefetch"
+	catalog := dccatalog.NewCatalog(tikvkv.NewTiKV(client, root), root)
+	store := NewMetaStore(catalog)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ids := make([]int64, 65)
+	for i := range ids {
+		id := int64(len(ids) - i)
+		ids[i] = id
+		if id == 32 {
+			continue // An empty collection keeps its slot.
+		}
+		for _, segID := range []int64{id*10 + 2, id*10 + 1} {
+			seg := &datapb.SegmentInfo{CollectionID: id, ID: segID, ManifestPath: "manifest"}
+			require.NoError(t, catalog.Update(ctx, metastore.AddSegment(seg)...))
+		}
+	}
+
+	read := store.StartRecoveryRead(ctx, ids)
+	defer read.Wait()
+	require.NoError(t, read.await(ctx))
+	for slot, id := range ids {
+		if id == 32 {
+			require.Empty(t, read.segments[slot])
+			continue
+		}
+		require.Len(t, read.segments[slot], 2)
+		require.Equal(t, id*10+1, read.segments[slot][0].GetID())
+		require.Equal(t, id*10+2, read.segments[slot][1].GetID())
+	}
+	require.Empty(t, store.GetAllSegments())
+
+	rejected := errors.New("invalid segment")
+	err := store.LoadFromRecovery(ctx, func(*datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+		return nil, rejected
+	}, read)
+	require.ErrorIs(t, err, rejected)
+	require.Empty(t, store.GetAllSegments())
+
+	require.NoError(t, store.LoadFromCatalog(ctx, ids, nil))
+	require.Len(t, store.GetAllSegments(), 2*(len(ids)-1))
+}
+
+func TestRecoveryRead_TakeSegmentsMatchesInstalledVersions(t *testing.T) {
+	client := tikv.SetupLocalTxn()
+	defer client.Close()
+	const root = "test/meta/recovered-versions"
+	catalog := dccatalog.NewCatalog(tikvkv.NewTiKV(client, root), root)
+	store := NewMetaStore(catalog)
+	ctx := t.Context()
+	// The catalog key includes the partition, while the installed table is
+	// keyed by segment ID alone. Only its surviving version may be counted.
+	for _, part := range []int64{10, 20} {
+		seg := &datapb.SegmentInfo{CollectionID: 1, PartitionID: part, ID: 42, ManifestPath: "manifest"}
+		require.NoError(t, catalog.Update(ctx, metastore.AddSegment(seg)...))
+	}
+	read := store.StartRecoveryRead(ctx, []int64{1})
+	defer read.Wait()
+	require.NoError(t, store.LoadFromRecovery(ctx, func(seg *datapb.SegmentInfo) (*datapb.SegmentInfo, error) {
+		return &datapb.SegmentInfo{CollectionID: seg.CollectionID, ID: seg.ID, PartitionID: seg.PartitionID, NumOfRows: 99}, nil
+	}, read))
+	installed, ok := store.GetSegment(42)
+	require.True(t, ok)
+	require.EqualValues(t, 99, installed.GetNumOfRows())
+
+	segments := read.TakeSegments()
+	require.Nil(t, read.segments)
+	for range 2 {
+		count := 0
+		for seg := range segments {
+			require.Same(t, installed, seg)
+			count++
+		}
+		require.Equal(t, 1, count)
+	}
 }

@@ -184,7 +184,9 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListSegments_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		mocks2.ExpectListSegments(suite.catalog, mock.Anything, nil, errors.New("mock"))
+		readErr := errors.New("segment read failed")
+		mocks2.ExpectListSegments(suite.catalog, mock.Anything, nil, readErr)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil).Once()
 		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
 		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
 		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
@@ -196,7 +198,7 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, meta.NewMetaStoreWithCollections(suite.catalog, 100), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
-		suite.Error(err)
+		suite.ErrorIs(err, readErr)
 	})
 
 	suite.Run("ListChannelCheckpoint_fail", func() {

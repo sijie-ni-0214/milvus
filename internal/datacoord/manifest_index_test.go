@@ -273,7 +273,7 @@ func TestSummaryModeIndexInfoKeepsRetainedTasksAndEmptySlots(t *testing.T) {
 			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(base, 1), TransformStartAfterTimetick: 100,
 		})))
 	}
-	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	version := indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
 	for _, id := range []int64{3, 4} {
 		require.NoError(t, im.AddSegmentIndex(ctx, &model.SegmentIndex{
@@ -336,7 +336,7 @@ func TestSummaryModeIndexInfoReadsManifestsConcurrently(t *testing.T) {
 			IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 100, BuildId: id, HasArtifact: true, IndexVersion: 1}},
 		})))
 	}
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	srv := &Server{meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}
 	srv.stateCode.Store(commonpb.StateCode_Healthy)
 	started := make(chan string, len(manifestEntries))

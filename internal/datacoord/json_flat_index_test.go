@@ -177,7 +177,7 @@ func TestJSONFlatSummaryConsumersExcludeRetiredArtifacts(t *testing.T) {
 	mt, dm, err := index.NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	dm.IndexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return jsonFlatTestSchema() })
 	flat := jsonFlatDefinition()
 	typed := model.CloneIndex(flat)

@@ -173,7 +173,7 @@ func TestSummarySnapshotExportRetiredJSONFlat(t *testing.T) {
 	indexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return data.Collection.GetSchema() })
 	targetMeta.IndexCatalog = indexMeta
 	targetMeta.ChunkManager = cm
-	require.NoError(t, indexMeta.UseSegmentSummaries(targetMeta.MetaStore))
+	require.NoError(t, indexMeta.UseSegmentSummaries(targetMeta.MetaStore, targetMeta.MetaStore.RangeAllSegments))
 	require.NoError(t, targetMeta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 6, CollectionID: 4, PartitionID: 5, State: commonpb.SegmentState_Importing,
 		StorageVersion: storage.StorageV3, IsImporting: true, InsertChannel: "channel",

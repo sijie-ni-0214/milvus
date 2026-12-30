@@ -18,9 +18,11 @@ package metacache
 
 import (
 	"context"
+	"iter"
 	"slices"
-	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -29,165 +31,116 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type collectionSegmentRecords struct {
-	index    int
-	id       int64
-	segments []*datapb.SegmentInfo
-}
-
-// RecoveryRead streams catalog segment records with bounded speculative
-// retention and reads channel checkpoints concurrently.
+// RecoveryRead holds one startup attempt. Each collection owns the same slot
+// during the catalog read, normalization and installation.
 type RecoveryRead struct {
-	readCtx        context.Context
-	cancel         context.CancelFunc
-	numCollections int
-	permits        chan struct{}
-	records        chan collectionSegmentRecords
-	segments       *conc.Future[struct{}]
-	checkpoints    *conc.Future[map[string]*msgpb.MsgPosition]
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   *conc.Future[struct{}]
+
+	collectionIDs []int64
+	segments      [][]*datapb.SegmentInfo
+	checkpoints   map[string]*msgpb.MsgPosition
 }
 
-// StartRecoveryRead starts the independent segment and checkpoint reads.
-// Segment reads are bounded to MetaStoreCfg.ReadConcurrency in-flight and
-// buffered unnormalized collections; backpressure pauses further reads until
-// LoadFromRecovery consumes and normalizes earlier collections.
-// Text index log paths are rebuilt under chunkManagerRootPath, matching
-// LoadFromCatalog.
+// StartRecoveryRead reads all segments and channel checkpoints concurrently
+// while RootCoord loads the collection schemas.
 func StartRecoveryRead(ctx context.Context, catalog metastore.GenericCatalog, chunkManagerRootPath string, collectionIDs []int64) *RecoveryRead {
 	readCtx, cancel := context.WithCancel(ctx)
-	concurrency := max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	ids := slices.Clone(collectionIDs)
-	permits := make(chan struct{}, concurrency)
-	records := make(chan collectionSegmentRecords, concurrency)
-
 	r := &RecoveryRead{
-		readCtx:        readCtx,
-		cancel:         cancel,
-		numCollections: len(ids),
-		permits:        permits,
-		records:        records,
+		ctx:           readCtx,
+		cancel:        cancel,
+		collectionIDs: slices.Clone(collectionIDs),
+		segments:      make([][]*datapb.SegmentInfo, len(collectionIDs)),
 	}
-	r.segments = conc.Go(func() (struct{}, error) {
-		defer close(records)
-		if len(ids) == 0 || readCtx.Err() != nil {
-			return struct{}{}, readCtx.Err()
-		}
-
-		var (
-			nextIdx  atomic.Int64
-			errOnce  sync.Once
-			firstErr error
-			wg       sync.WaitGroup
-		)
-		setErr := func(err error) {
-			if err == nil {
-				return
-			}
-			errOnce.Do(func() {
-				firstErr = err
-				cancel()
-			})
-		}
-
-		workers := min(concurrency, len(ids))
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for {
-					select {
-					case permits <- struct{}{}:
-					case <-readCtx.Done():
-						return
-					}
-
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(ids) {
-						<-permits
-						return
-					}
-					if readCtx.Err() != nil {
-						<-permits
-						return
-					}
-
-					id := ids[idx]
-					segments, err := metastore.ListSegments(readCtx, catalog, id, chunkManagerRootPath)
-					if err != nil {
-						<-permits
-						setErr(err)
-						return
-					}
-					if readCtx.Err() != nil {
-						<-permits
-						return
-					}
-
-					select {
-					case records <- collectionSegmentRecords{index: idx, id: id, segments: segments}:
-					case <-readCtx.Done():
-						<-permits
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return struct{}{}, firstErr
-		}
-		return struct{}{}, readCtx.Err()
+	g, gctx := errgroup.WithContext(readCtx)
+	g.Go(func() error {
+		return r.readSegments(gctx, catalog, chunkManagerRootPath)
 	})
-	r.checkpoints = conc.Go(func() (map[string]*msgpb.MsgPosition, error) {
-		return metastore.ListChannelCheckpoints(readCtx, catalog)
+	g.Go(func() (err error) {
+		r.checkpoints, err = metastore.ListChannelCheckpoints(gctx, catalog)
+		return err
+	})
+	r.done = conc.Go(func() (struct{}, error) {
+		return struct{}{}, g.Wait()
 	})
 	return r
 }
 
-func (r *RecoveryRead) abort() {
-	if r != nil {
-		r.cancel()
+func (r *RecoveryRead) readSegments(ctx context.Context, catalog metastore.GenericCatalog, rootPath string) error {
+	if len(r.collectionIDs) == 0 || ctx.Err() != nil {
+		return ctx.Err()
 	}
+	if scanner, ok := catalog.(metastore.CollectionScanner); ok {
+		scan := metastore.NewCollectionScan(r.collectionIDs)
+		scanned, err := metastore.ScanSegmentsForRecovery(ctx, scanner, scan, rootPath, r.segments)
+		if err != nil || scanned {
+			return err
+		}
+	}
+
+	// Separately stored binlogs must be joined with their segments.
+	return r.forEachCollection(ctx, func(ctx context.Context, slot int, id int64) (err error) {
+		r.segments[slot], err = metastore.ListSegments(ctx, catalog, id, rootPath)
+		return err
+	})
 }
 
-func (r *RecoveryRead) done() <-chan struct{} {
-	return r.readCtx.Done()
+// Use a fixed number of workers even when there are millions of collections.
+func (r *RecoveryRead) forEachCollection(ctx context.Context, fn func(context.Context, int, int64) error) error {
+	workers := min(max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()), len(r.collectionIDs))
+	g, gctx := errgroup.WithContext(ctx)
+	var next atomic.Int64
+	for range workers {
+		g.Go(func() error {
+			for gctx.Err() == nil {
+				slot := int(next.Add(1) - 1)
+				if slot >= len(r.collectionIDs) {
+					return nil
+				}
+				if err := fn(gctx, slot, r.collectionIDs[slot]); err != nil {
+					return err
+				}
+			}
+			return gctx.Err()
+		})
+	}
+	return g.Wait()
 }
 
-func (r *RecoveryRead) err() error {
-	return r.readCtx.Err()
-}
-
-func (r *RecoveryRead) releasePermit() {
-	<-r.permits
-}
-
-func (r *RecoveryRead) awaitSegmentsErr(ctx context.Context) error {
+func (r *RecoveryRead) await(ctx context.Context) error {
 	select {
-	case <-r.segments.Inner():
-		return r.segments.Err()
+	case <-r.done.Inner():
+		if err := r.done.Err(); err != nil {
+			return err
+		}
+		return r.ctx.Err()
 	case <-ctx.Done():
-		r.abort()
 		return ctx.Err()
 	}
 }
 
-func (r *RecoveryRead) awaitCheckpoints(ctx context.Context) (map[string]*msgpb.MsgPosition, error) {
-	select {
-	case <-r.checkpoints.Inner():
-		return r.checkpoints.Await()
-	case <-ctx.Done():
-		r.abort()
-		return nil, ctx.Err()
+// TakeSegments transfers the normalized groups to the startup rebuild after
+// LoadFromRecovery succeeds. Each traversal has its own cursor. Both readers
+// share the installed segment protos and must treat them as immutable.
+func (r *RecoveryRead) TakeSegments() iter.Seq[*datapb.SegmentInfo] {
+	groups := r.segments
+	r.segments = nil
+	return func(yield func(*datapb.SegmentInfo) bool) {
+		for _, group := range groups {
+			for _, segment := range group {
+				if !yield(segment) {
+					return
+				}
+			}
+		}
 	}
 }
 
 // Wait joins both reads. Their owner can cancel the context before waiting.
 func (r *RecoveryRead) Wait() {
-	if r == nil {
-		return
+	if r != nil {
+		_ = r.done.Err()
+		r.cancel()
 	}
-	defer r.cancel()
-	_, _ = r.segments.Await()
-	_, _ = r.checkpoints.Await()
 }

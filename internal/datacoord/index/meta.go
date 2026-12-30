@@ -230,37 +230,20 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 	collectionSegIdxes := make([][]*model.SegmentIndex, len(collectionIDs))
 	g, ctx := errgroup.WithContext(recoveryCtx)
 	g.Go(func() error {
-		fieldIndexes, err := metastore.ListValues[*model.Index](ctx, m.Catalog, metastore.IndexType, nil)
+		batches, err := metastore.ListIndexesForRecovery(ctx, m.Catalog, collectionIDs)
 		if err != nil {
 			mlog.Error(ctx, "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
 			return err
 		}
-		for _, fieldIndex := range fieldIndexes {
-			m.updateCollectionIndex(fieldIndex)
+		for _, batch := range batches {
+			for _, fieldIndex := range batch {
+				m.updateCollectionIndex(fieldIndex)
+			}
 		}
 		return nil
 	})
 	g.Go(func() error {
-		pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-		defer pool.Release()
-		futures := make([]*conc.Future[any], 0, len(collectionIDs))
-		for i, collID := range collectionIDs {
-			if ctx.Err() != nil {
-				break
-			}
-			futures = append(futures, pool.Submit(func() (any, error) {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				segIdxes, err := metastore.ListSegmentIndexes(ctx, m.Catalog, collID)
-				if err != nil {
-					return nil, err
-				}
-				collectionSegIdxes[i] = segIdxes
-				return nil, nil
-			}))
-		}
-		if err := conc.BlockOnAll(futures...); err != nil {
+		if err := m.readSegmentIndexes(ctx, collectionIDs, collectionSegIdxes); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -268,7 +251,7 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 		}
 		for _, segIdxes := range collectionSegIdxes {
 			for _, segIdx := range segIdxes {
-				// ListSegmentIndexes supplied a durable catalog row.
+				// Recovery found a durable catalog row.
 				segIdx.ManifestPublished = false
 				if segIdx.IndexMemSize == 0 {
 					segIdx.IndexMemSize = segIdx.IndexSerializedSize * paramtable.Get().DataCoordCfg.IndexMemSizeEstimateMultiplier.GetAsUint64()
@@ -302,6 +285,37 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 
 	mlog.Info(recoveryCtx, "indexMeta reloadFromKV done", mlog.Duration("duration", record.ElapseSpan()))
 	return nil
+}
+
+func (m *IndexMeta) readSegmentIndexes(ctx context.Context, collectionIDs []int64, collectionSegIdxes [][]*model.SegmentIndex) error {
+	if scanner, ok := m.Catalog.(metastore.CollectionScanner); ok {
+		scan := metastore.NewCollectionScan(collectionIDs)
+		return scanner.WalkCollections(ctx, metastore.SegmentIndexType, scan, nil, func(slot int, record any) error {
+			collectionSegIdxes[slot] = append(collectionSegIdxes[slot], record.(*model.SegmentIndex))
+			return nil
+		})
+	}
+
+	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
+	defer pool.Release()
+	futures := make([]*conc.Future[any], 0, len(collectionIDs))
+	for i, collID := range collectionIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		futures = append(futures, pool.Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			segIdxes, err := metastore.ListSegmentIndexes(ctx, m.Catalog, collID)
+			if err != nil {
+				return nil, err
+			}
+			collectionSegIdxes[i] = segIdxes
+			return nil, nil
+		}))
+	}
+	return conc.BlockOnAll(futures...)
 }
 
 // updateCollectionIndex installs index, which replaces any stored definition

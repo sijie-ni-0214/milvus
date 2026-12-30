@@ -18,9 +18,11 @@ package meta
 
 import (
 	"context"
+	"iter"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -40,6 +42,8 @@ type SegmentIndexCatalog interface {
 	// SetCollectionSchemaGetter binds the local schema cache before recovery.
 	SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema)
 
+	// UseSegmentSummaries seeds index statistics from this recovery's segments.
+	UseSegmentSummaries(metacache.MetaView, iter.Seq[*datapb.SegmentInfo]) error
 	UsesSegmentSummaries() bool
 	IsIndexExist(collID, indexID UniqueID) bool
 	FinishTask(result *workerpb.IndexTaskInfo) error

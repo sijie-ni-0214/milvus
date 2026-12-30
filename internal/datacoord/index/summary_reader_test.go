@@ -43,7 +43,7 @@ func TestSummaryModeRecoveryDoesNotCreateBuildRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 1, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 10, FieldId: 100, BuildId: 20, HasArtifact: true, SerializedSize: 500}}})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	summaries := dm.IndexMeta.GetSegmentIndexSummaries(1, 3)
 	require.Contains(t, summaries, int64(10))
 	require.EqualValues(t, 20, summaries[10].BuildID)
@@ -89,7 +89,7 @@ func TestSummaryModeEmptyCompletionConsumers(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{SegmentID: 3, CollectionID: 1, PartitionID: 2, IndexID: 10, BuildID: 20, IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}))
 	require.NoError(t, mt.FinishTask(ctx, &workerpb.IndexTaskInfo{BuildID: 20, State: commonpb.IndexState_Finished}))
 	require.Equal(t, []int64{3}, dm.IndexMeta.GetIndexedSegments(1, []int64{3}, []int64{100}))
@@ -108,7 +108,7 @@ func TestSummaryModeIndexStatePreservesFailureReason(t *testing.T) {
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 	})))
-	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	require.NoError(t, im.AddSegmentIndex(ctx, &model.SegmentIndex{
 		SegmentID: 3, CollectionID: 1, PartitionID: 2, IndexID: 10, BuildID: 20, IndexState: commonpb.IndexState_InProgress,
 	}))

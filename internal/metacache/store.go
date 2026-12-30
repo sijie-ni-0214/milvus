@@ -41,7 +41,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -706,28 +705,24 @@ func (s *metaStore) GcConfirm(_ context.Context, collectionID, partitionID typeu
 // use.
 type SegmentNormalizer func(segment *datapb.SegmentInfo) (*datapb.SegmentInfo, error)
 
-// StartRecoveryRead starts a bounded recovery read using this store's catalog
+// StartRecoveryRead starts a recovery read using this store's catalog
 // and chunk manager root path.
 func (s *metaStore) StartRecoveryRead(ctx context.Context, collectionIDs []int64) *RecoveryRead {
 	return StartRecoveryRead(ctx, s.catalog, s.chunkManagerRootPath, collectionIDs)
 }
 
-// LoadFromCatalog loads segments and channel checkpoints. A non-nil normalize
-// runs on every segment first; if it fails, no segment is installed.
+// LoadFromCatalog performs the same recovery without an earlier prefetch.
 func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error {
-	return s.loadFromCatalog(ctx, collectionIDs, normalize, nil)
+	read := s.StartRecoveryRead(ctx, collectionIDs)
+	defer read.Wait()
+	return s.LoadFromRecovery(ctx, normalize, read)
 }
 
-// LoadFromRecovery installs a single startup read after validation succeeds.
+// LoadFromRecovery normalizes the complete read in place. Nothing is installed
+// until all collections have passed validation.
 func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error {
-	return s.loadFromCatalog(ctx, nil, normalize, read)
-}
-
-func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, read *RecoveryRead) error {
 	record := timerecord.NewTimeRecorder("metaStore")
-	if read != nil {
-		defer read.abort()
-	}
+	defer read.cancel()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -738,183 +733,70 @@ func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, 
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
 
-	var (
-		normalizedSegments [][]*datapb.SegmentInfo
-		err                error
-	)
-	if read == nil {
-		normalizedSegments, err = s.loadCatalogSegments(ctx, collectionIDs, normalize)
-	} else {
-		normalizedSegments, err = s.consumeRecoverySegments(ctx, normalize, read)
+	if err := read.await(ctx); err != nil {
+		return err
 	}
+	err := read.forEachCollection(ctx, func(ctx context.Context, slot int, id int64) error {
+		return s.normalizeCollectionSegments(ctx, id, read.segments[slot], normalize)
+	})
 	if err != nil {
 		return err
 	}
 
-	var channelCPs map[string]*msgpb.MsgPosition
-	if read == nil {
-		channelCPs, err = metastore.ListChannelCheckpoints(ctx, s.catalog)
-	} else {
-		channelCPs, err = read.awaitCheckpoints(ctx)
+	// Build the complete table before publishing it to readers.
+	next := newSegmentTable()
+	var rows int
+	for _, segments := range read.segments {
+		rows += len(segments)
+		if len(segments) > 0 {
+			next.apply(segments, nil, nil, false)
+		}
 	}
-	if err != nil {
-		return err
+	// A segment ID may have catalog rows under different partition keys.
+	// Only the version installed in the table contributes to recovery.
+	if rows != next.len() {
+		for i, group := range read.segments {
+			read.segments[i] = slices.DeleteFunc(group, func(seg *datapb.SegmentInfo) bool {
+				installed, _ := next.get(seg.GetID())
+				return installed != seg
+			})
+		}
+	}
+	for vChannel, pos := range read.checkpoints {
+		pos.ChannelName = vChannel
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	for _, segments := range normalizedSegments {
-		if len(segments) > 0 {
-			s.segments.Load().apply(segments, nil, nil, false)
-		}
-	}
-	s.emitSegmentMetrics()
-
+	numCheckpoints := len(read.checkpoints)
 	s.mu.Lock()
-	for vChannel, pos := range channelCPs {
-		pos.ChannelName = vChannel
-		s.checkpoints[vChannel] = pos
-	}
+	s.checkpoints = read.checkpoints
+	s.segments.Store(next)
 	s.mu.Unlock()
+	s.emitSegmentMetrics()
 	s.emitCheckpointMetrics()
 
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
-		mlog.Int("numSegments", s.segments.Load().len()),
-		mlog.Int("numCheckpoints", len(channelCPs)),
+		mlog.Int("numSegments", next.len()),
+		mlog.Int("numCheckpoints", numCheckpoints),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 
-func (s *metaStore) loadCatalogSegments(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) ([][]*datapb.SegmentInfo, error) {
-	normalizedSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
-	if len(collectionIDs) == 0 {
-		return normalizedSegments, nil
-	}
-
-	pool := conc.NewPool[any](max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()))
-	defer pool.Release()
-	futures := make([]*conc.Future[any], 0, len(collectionIDs))
-	for i, id := range collectionIDs {
-		if ctx.Err() != nil {
-			break
-		}
-		futures = append(futures, pool.Submit(func() (any, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			segments, err := metastore.ListSegments(ctx, s.catalog, id, s.chunkManagerRootPath)
-			if err != nil {
-				return nil, err
-			}
-			normalized, err := s.normalizeCollectionSegments(ctx, id, segments, normalize)
-			if err != nil {
-				return nil, err
-			}
-			normalizedSegments[i] = normalized
-			return nil, nil
-		}))
-	}
-	if err := conc.BlockOnAll(futures...); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return normalizedSegments, nil
-}
-
-func (s *metaStore) consumeRecoverySegments(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) ([][]*datapb.SegmentInfo, error) {
-	normalizedSegments := make([][]*datapb.SegmentInfo, read.numCollections)
-	if read.numCollections > 0 {
-		consumeCtx, cancelConsume := context.WithCancel(ctx)
-		defer cancelConsume()
-
-		var (
-			errOnce     sync.Once
-			consumerErr error
-			wg          sync.WaitGroup
-		)
-		setErr := func(err error) {
-			if err == nil {
-				return
-			}
-			errOnce.Do(func() {
-				consumerErr = err
-				cancelConsume()
-				read.abort()
-			})
-		}
-
-		workers := min(max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()), read.numCollections)
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for {
-					var (
-						entry collectionSegmentRecords
-						ok    bool
-					)
-					select {
-					case entry, ok = <-read.records:
-						if !ok {
-							return
-						}
-					case <-consumeCtx.Done():
-						read.abort()
-						return
-					case <-read.done():
-						return
-					}
-
-					normalized, err := s.normalizeCollectionSegments(consumeCtx, entry.id, entry.segments, normalize)
-					if err != nil {
-						setErr(err)
-						return
-					}
-					if consumeCtx.Err() != nil {
-						read.abort()
-						return
-					}
-					normalizedSegments[entry.index] = normalized
-					read.releasePermit()
-				}
-			}()
-		}
-		wg.Wait()
-
-		if consumerErr != nil {
-			return nil, consumerErr
-		}
-		if err := ctx.Err(); err != nil {
-			read.abort()
-			return nil, err
-		}
-	}
-
-	if err := read.awaitSegmentsErr(ctx); err != nil {
-		return nil, err
-	}
-	if err := read.err(); err != nil {
-		return nil, err
-	}
-	return normalizedSegments, nil
-}
-
-func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionID int64, segments []*datapb.SegmentInfo, normalize SegmentNormalizer) ([]*datapb.SegmentInfo, error) {
+func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionID int64, segments []*datapb.SegmentInfo, normalize SegmentNormalizer) error {
 	coll, _ := s.GetCollection(collectionID)
 	vchannels := vchannelsOf(coll)
 	var prunable map[int64]struct{}
 	prunableLoaded := false
 	for j, segment := range segments {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if normalize != nil {
 			normalized, err := normalize(segment)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			segment = normalized
 			segments[j] = normalized
@@ -924,7 +806,7 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 		}
 		normalizeWith(segment, vchannels, prunable, false)
 	}
-	return segments, nil
+	return nil
 }
 
 func (s *metaStore) emitSegmentMetrics() {

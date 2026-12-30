@@ -18,8 +18,6 @@ package datacoord
 
 import (
 	"context"
-	"strconv"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,7 +131,7 @@ func TestMetaPrefetchCloseCancelsIndexRecovery(t *testing.T) {
 	require.Nil(t, indexMeta, "failed recovery must not publish partial metadata")
 }
 
-func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
+func TestMetaPrefetchCloseCancelsSegmentReads(t *testing.T) {
 	paramtable.Init()
 	old := paramtable.Get().MetaStoreCfg.ReadConcurrency.SwapTempValue("2")
 	t.Cleanup(func() {
@@ -143,8 +141,7 @@ func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	listed := make(chan int64, 5)
-	var listCount atomic.Int32
+	started := make(chan struct{}, 2)
 	catalog := catalogmocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
@@ -154,14 +151,10 @@ func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
 		metastore.StatsBinlogType, metastore.BM25BinlogType,
 	), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentType, mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, _ *metastore.ModelType, prefix []string, _ metastore.ListOptions) (metastore.ListResult, error) {
-			collID, err := strconv.ParseInt(prefix[0], 10, 64)
-			if err != nil {
-				return metastore.ListResult{}, err
-			}
-			listCount.Add(1)
-			listed <- collID
-			return metastore.ListResult{}, nil
+		func(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return metastore.ListResult{}, ctx.Err()
 		},
 	).Times(2)
 
@@ -174,9 +167,9 @@ func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
 
 	for range 2 {
 		select {
-		case <-listed:
+		case <-started:
 		case <-time.After(5 * time.Second):
-			t.Fatal("bounded segment prefetch did not fill")
+			t.Fatal("segment reads did not start")
 		}
 	}
 
@@ -187,8 +180,7 @@ func TestMetaPrefetchCloseUnblocksBoundedSegmentBackpressure(t *testing.T) {
 	select {
 	case <-closed.Inner():
 	case <-time.After(5 * time.Second):
-		t.Fatal("CloseMetaPrefetch deadlocked while segment producer was paused by backpressure")
+		t.Fatal("CloseMetaPrefetch did not cancel in-flight segment reads")
 	}
 	require.NoError(t, ctx.Err())
-	require.Equal(t, int32(2), listCount.Load())
 }

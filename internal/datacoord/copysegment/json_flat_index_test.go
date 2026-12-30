@@ -84,7 +84,7 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 		s.Run(scenario.name, func() {
 			ctx := context.Background()
 			task, copies, m, im, resp, entries := s.newCopiedJSONFlatManifestFixture()
-			s.Require().NoError(im.UseSegmentSummaries(m.MetaStore))
+			s.Require().NoError(im.UseSegmentSummaries(m.MetaStore, m.MetaStore.RangeAllSegments))
 			result := resp.GetSegmentResults()[0]
 			if scenario.acknowledged {
 				result.ManifestIndexRewritten = proto.Bool(true)

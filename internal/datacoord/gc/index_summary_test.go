@@ -157,7 +157,7 @@ func TestSummaryGCProtectsManifestWithoutResidentBuild(t *testing.T) {
 		ManifestPath: packed.MarshalManifestPath(base, 1), ManifestHasIndex: true,
 		IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 4, BuildId: 5, HasArtifact: true, IndexVersion: 1}},
 	})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cm}))
 	entry := packed.ManifestIndexInfo{
 		IndexID: 4, BuildID: 5, IndexVersion: 1, IndexName: "idx", IndexType: "HNSW",
@@ -196,7 +196,7 @@ func TestSummaryGCRefreshesSegmentAfterTaskRetirement(t *testing.T) {
 		ManifestPath: packed.MarshalManifestPath(base, 1),
 	}
 	require.NoError(t, mt.AddSegment(t.Context(), meta.NewSegmentInfo(old)))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	published := proto.Clone(old).(*datapb.SegmentInfo)
 	published.ManifestPath = packed.MarshalManifestPath(base, 2)
 	published.ManifestHasIndex = true
@@ -232,7 +232,7 @@ func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
 				StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(base, 1), ManifestHasIndex: hasArtifact,
 				IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 4, BuildId: 5, HasArtifact: hasArtifact, IndexVersion: 1}},
 			})))
-			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+			require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 			gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
 				Cli: storage.NewLocalChunkManager(objectstorage.RootPath(root)),
 			}))
@@ -307,7 +307,7 @@ func TestSummaryGCRechecksPinAfterTaskLookup(t *testing.T) {
 		ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 		ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1), ManifestHasIndex: true,
 	})))
-	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	lookup := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).To(func(_ *index.IndexMeta, buildID int64) (bool, *model.SegmentIndex) {
 		dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 42, CollectionId: 1}, []int64{3}, []int64{buildID})
 		mt.MetaStore.PutSegment(&datapb.SegmentInfo{
@@ -342,7 +342,7 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 			{IndexId: 11, BuildId: 21, FieldId: 101, HasArtifact: true},
 		},
 	})))
-	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore, mt.MetaStore.RangeAllSegments))
 	require.Equal(t, []int64{3}, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
 	discover := mockey.Mock((*GarbageCollector).GetDroppedSegmentIndexFiles).To(
 		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, GcBlockReason) {

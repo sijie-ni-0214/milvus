@@ -19,6 +19,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 	"time"
 
@@ -168,18 +169,15 @@ func (s *SegmentsInfo) watchCollectionQuotaChanges() {
 	})
 }
 
-// RebuildFromStore initializes the DataCoord-side state for every segment
-// already present in the shared store. Recovery loads segments straight into
-// the store (MetaStore.LoadFromCatalog), bypassing SetSegment, so without this
-// the compaction relations and the per-segment transient state would stay
-// empty until each segment happens to be written again.
-func (s *SegmentsInfo) RebuildFromStore() {
+// RebuildFromStore seeds per-segment transient state and compaction relations
+// for the normalized segments that recovery installed without SetSegment.
+func (s *SegmentsInfo) RebuildFromStore(segments iter.Seq[*datapb.SegmentInfo]) {
 	var compacted []*datapb.SegmentInfo
-	for id, segProto := range s.store.GetAllSegments() {
+	for segProto := range segments {
 		if len(segProto.GetCompactionFrom()) > 0 {
 			compacted = append(compacted, segProto)
 		}
-		s.dcState.Insert(id, newDCSegmentState(segProto))
+		s.dcState.Insert(segProto.GetID(), newDCSegmentState(segProto))
 	}
 	s.updateCompactionTo(nil, compacted)
 }
