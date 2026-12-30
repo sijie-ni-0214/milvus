@@ -254,18 +254,17 @@ func (s *Server) initQueryCoord() error {
 		fmt.Sprintf("query coordinator connecting to %s.", metaType))
 	switch metaType {
 	case util.MetaStoreTypeTiKV:
-		s.kv = tikv.NewTiKV(s.tikvCli, Params.TiKVCfg.MetaRootPath.GetValue(),
-			tikv.WithRequestTimeout(paramtable.Get().TiKVCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
+		s.kv = s.newTiKVMetaKV()
 		idAllocatorKV = tsoutil.NewTSOTiKVBase(s.tikvCli, Params.TiKVCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	case util.MetaStoreTypeEtcd:
 		s.kv = s.newEtcdMetaKV()
-		if s.metaPrefetch != nil {
-			s.kv = s.metaPrefetch
-			defer s.metaPrefetch.release()
-		}
 		idAllocatorKV = tsoutil.NewTSOKVBase(s.etcdCli, Params.EtcdCfg.KvRootPath.GetValue(), "querycoord-id-allocator")
 	default:
 		return merr.WrapErrServiceInternalMsg("unsupported meta store: %s", metaType)
+	}
+	if s.metaPrefetch != nil {
+		s.kv = s.metaPrefetch
+		defer s.metaPrefetch.release()
 	}
 	mlog.Info(s.ctx,
 		fmt.Sprintf("query coordinator successfully connected to %s.", metaType))
@@ -474,14 +473,24 @@ func (s *Server) SetAddress(address string) {
 	s.address = address
 }
 
-// StartMetaPrefetch starts reading the metadata Init recovers, so that
-// MixCoord overlaps those cold etcd reads with DataCoord recovery. It only
-// reads; Init serves its walks of that metadata from it. Call it before Init.
+// StartMetaPrefetch overlaps the read-only QueryCoord walks with DataCoord
+// recovery. Call it before Init, while there are no QueryCoord writers.
 func (s *Server) StartMetaPrefetch() {
-	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeEtcd || s.etcdCli == nil {
-		return
+	switch Params.MetaStoreCfg.MetaStoreType.GetValue() {
+	case util.MetaStoreTypeTiKV:
+		if s.tikvCli != nil {
+			s.metaPrefetch = newMetaPrefetchKV(s.ctx, s.newTiKVMetaKV())
+		}
+	case util.MetaStoreTypeEtcd:
+		if s.etcdCli != nil {
+			s.metaPrefetch = newMetaPrefetchKV(s.ctx, s.newEtcdMetaKV())
+		}
 	}
-	s.metaPrefetch = newMetaPrefetchKV(s.ctx, s.newEtcdMetaKV())
+}
+
+func (s *Server) newTiKVMetaKV() kv.MetaKv {
+	return tikv.NewTiKV(s.tikvCli, Params.TiKVCfg.MetaRootPath.GetValue(),
+		tikv.WithRequestTimeout(paramtable.Get().TiKVCfg.RequestTimeout.GetAsDuration(time.Millisecond)))
 }
 
 func (s *Server) newEtcdMetaKV() kv.MetaKv {

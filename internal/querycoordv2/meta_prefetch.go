@@ -25,7 +25,7 @@ type prefetchedKV struct {
 }
 
 // metaPrefetchKV walks the QueryCoord recovery prefixes in the background
-// before QueryCoord initializes, so the cold etcd reads overlap DataCoord
+// before QueryCoord initializes, so the cold metadata reads overlap DataCoord
 // recovery, and serves later walks of those prefixes from that read.
 //
 // The prefetched state stays exact until QueryCoord writes: nothing else writes

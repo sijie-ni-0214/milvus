@@ -7,11 +7,15 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/testutils"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/txnkv"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 )
 
 func walkAll(t *testing.T, store kv.MetaKv, prefix string) map[string]string {
@@ -92,4 +96,33 @@ func TestMetaPrefetchKV(t *testing.T) {
 		require.ErrorIs(t, err, injected)
 		require.Equal(t, 1, calls)
 	})
+}
+
+func TestMetaPrefetchTiKV(t *testing.T) {
+	client, cluster, pd, err := testutils.NewMockTiKV("", nil)
+	require.NoError(t, err)
+	testutils.BootstrapWithSingleStore(cluster)
+	store, err := tikv.NewTestTiKVStore(client, pd, nil, nil, 0)
+	require.NoError(t, err)
+	defer store.Close()
+	backend := &Params.MetaStoreCfg.MetaStoreType
+	defer backend.SwapTempValue(backend.SwapTempValue(util.MetaStoreTypeTiKV))
+	s := &Server{ctx: t.Context(), tikvCli: &txnkv.Client{KVStore: store}}
+	base := s.newTiKVMetaKV()
+	for _, prefix := range metaPrefetchPrefixes {
+		require.NoError(t, base.Save(t.Context(), prefix+"1", "old"))
+	}
+	s.StartMetaPrefetch()
+	require.NotNil(t, s.metaPrefetch)
+	for _, prefix := range metaPrefetchPrefixes {
+		want := walkAll(t, base, prefix)
+		require.Len(t, want, 1)
+		require.Equal(t, want, walkAll(t, s.metaPrefetch, prefix))
+		require.NoError(t, base.Save(t.Context(), prefix+"2", "new"))
+		require.Equal(t, want, walkAll(t, s.metaPrefetch, prefix))
+	}
+	s.metaPrefetch.release()
+	for _, prefix := range metaPrefetchPrefixes {
+		require.Len(t, walkAll(t, s.metaPrefetch, prefix), 2)
+	}
 }

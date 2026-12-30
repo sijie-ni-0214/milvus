@@ -1710,7 +1710,7 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	// Recover DataViews before QueryViews acquire their exact-version references.
 	// Neither coordinator starts background GC/balancing until both have recovered.
 	// QueryCoord's metadata reads need nothing DataCoord recovers: start them
-	// now so their cold etcd reads overlap DataCoord recovery.
+	// now so their cold metadata reads overlap DataCoord recovery.
 	s.queryCoordServer.StartMetaPrefetch()
 	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	started := time.Now()
