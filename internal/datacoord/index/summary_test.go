@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -458,4 +459,33 @@ func TestRecoveryReusesSegmentGroups(t *testing.T) {
 			require.False(t, ok, "subsequent lookups must use the live MetaStore")
 		})
 	}
+}
+
+func TestRecoverySummaryCountsMatchIndividualUpdates(t *testing.T) {
+	segments := []*datapb.SegmentInfo{
+		{ID: 1, CollectionID: 11, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 9, SerializedSize: 12}, {IndexId: 8}}},
+		{ID: 2, CollectionID: 11, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 9, SerializedSize: 31}}},
+		{ID: 3, CollectionID: 12, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 9, SerializedSize: 6}}},
+		{ID: 4, CollectionID: 11, IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 9}}},
+	}
+	im := &IndexMeta{}
+	var want indexTaskCounts
+	active := &model.Index{CollectionID: 11, IndexID: 9}
+	for _, counts := range []*indexTaskCounts{&want, &im.taskCounts} {
+		counts.replaceIndex(nil, active)
+		counts.replaceTask(nil, &model.SegmentIndex{CollectionID: 11, IndexID: 9, IndexState: commonpb.IndexState_InProgress, IndexSerializedSize: 17})
+	}
+	for _, segment := range segments {
+		for _, summary := range segment.GetIndexSummaries() {
+			want.adjustSummary(model.SegmentIndexSummaryFromProto(segment, summary), 1)
+		}
+	}
+	gauges := metrics.DataCoordStoredIndexFilesSize
+	gauge := gauges.WithLabelValues("", "", "11")
+	t.Cleanup(func() { gauges.DeleteLabelValues("", "", "11") })
+	require.NoError(t, im.UseSegmentSummaries(metacache.NewMetaStore(nil), slices.Values(segments)))
+	require.Eventually(t, func() bool { return testutil.ToFloat64(gauge) == 60 }, time.Second, 5*time.Millisecond)
+	require.Equal(t, want.byIndex, im.taskCounts.byIndex)
+	require.Equal(t, want.activeSizes, im.taskCounts.activeSizes)
+	require.Equal(t, want.total, im.taskCounts.total)
 }

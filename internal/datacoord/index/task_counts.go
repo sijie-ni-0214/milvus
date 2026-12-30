@@ -89,16 +89,16 @@ func (c *indexTaskCounts) adjustTask(task *model.SegmentIndex, delta int64) {
 	if task == nil {
 		return
 	}
-	c.adjustIndex(task.CollectionID, task.IndexID, task.IndexState, task.IsDeleted, task.IndexSerializedSize, delta)
+	c.adjustIndex(task.CollectionID, task.IndexID, task.IndexState, task.IsDeleted, delta, delta*int64(task.IndexSerializedSize))
 }
 
 func (c *indexTaskCounts) adjustSummary(summary *model.SegmentIndexSummary, delta int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.adjustIndex(summary.CollectionID, summary.IndexID, summary.IndexState, summary.IsDeleted, summary.IndexSerializedSize, delta)
+	c.adjustIndex(summary.CollectionID, summary.IndexID, summary.IndexState, summary.IsDeleted, delta, delta*int64(summary.IndexSerializedSize))
 }
 
-func (c *indexTaskCounts) adjustIndex(collectionID, indexID int64, state commonpb.IndexState, deleted bool, serializedSize uint64, delta int64) {
+func (c *indexTaskCounts) adjustIndex(collectionID, indexID int64, state commonpb.IndexState, deleted bool, delta, size int64) {
 	key := [2]int64{collectionID, indexID}
 	active := c.active[key]
 	stats := c.byIndex[key]
@@ -108,7 +108,6 @@ func (c *indexTaskCounts) adjustIndex(collectionID, indexID int64, state commonp
 			c.total[slot] += delta
 		}
 	}
-	size := delta * int64(serializedSize)
 	stats.size += size
 	if stats == (indexTaskStats{}) {
 		delete(c.byIndex, key)

@@ -19,6 +19,7 @@ package index
 import (
 	"iter"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -33,11 +34,36 @@ func (m *IndexMeta) UseSegmentSummaries(source metacache.MetaView, segments iter
 		return nil
 	}
 	m.summarySource = source
+	// A stored summary represents one finished build. Fold adjacent segments
+	// of the same collection without materializing a model per build. Counts
+	// are additive even if the iterator returns a collection in several runs.
+	type totals struct{ count, size int64 }
+	byIndex := make(map[int64]totals)
+	var collectionID int64
+	flush := func() {
+		if len(byIndex) == 0 {
+			return
+		}
+		m.taskCounts.mu.Lock()
+		for indexID, sum := range byIndex {
+			m.taskCounts.adjustIndex(collectionID, indexID, commonpb.IndexState_Finished, false, sum.count, sum.size)
+		}
+		m.taskCounts.mu.Unlock()
+		clear(byIndex)
+	}
 	for segment := range segments {
+		if collectionID != segment.GetCollectionID() {
+			flush()
+			collectionID = segment.GetCollectionID()
+		}
 		for _, summary := range segment.GetIndexSummaries() {
-			m.taskCounts.adjustSummary(model.SegmentIndexSummaryFromProto(segment, summary), 1)
+			sum := byIndex[summary.GetIndexId()]
+			sum.count++
+			sum.size += int64(summary.GetSerializedSize())
+			byIndex[summary.GetIndexId()] = sum
 		}
 	}
+	flush()
 	go m.taskCounts.publishStoredSizes()
 	return nil
 }
