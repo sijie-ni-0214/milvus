@@ -281,10 +281,14 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	return mt, nil
 }
 
-// Both rebuilds read the same installed protos and populate independent
-// state. Finish both before recovering segment change groups.
+// The rebuilds and metric publication only read installed protos. Join
+// all three, including on failure, before the store can be reused.
 func (m *Meta) rebuildSegmentMetadata(segments iter.Seq[*datapb.SegmentInfo]) error {
 	var rebuild errgroup.Group
+	rebuild.Go(func() error {
+		m.MetaStore.PublishRecoveryMetrics(m.Ctx)
+		return nil
+	})
 	rebuild.Go(func() error {
 		started := time.Now()
 		m.Segments.RebuildFromStore(segments)

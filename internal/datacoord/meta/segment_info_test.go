@@ -600,7 +600,8 @@ func (failingSummaryCatalog) UseSegmentSummaries(_ metacache.MetaView, segments 
 }
 
 func TestRebuildSegmentMetadataRunsInParallel(t *testing.T) {
-	mt := &Meta{Ctx: t.Context(), Segments: NewSegmentsInfo(metacache.NewMetaStore(nil)), IndexCatalog: failingSummaryCatalog{}}
+	store := metacache.NewMetaStore(nil)
+	mt := &Meta{Ctx: t.Context(), MetaStore: store, Segments: NewSegmentsInfo(store), IndexCatalog: failingSummaryCatalog{}}
 	// Neither reader can complete until both have started traversing.
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})

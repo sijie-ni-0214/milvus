@@ -273,6 +273,7 @@ func TestRecoveryRead_NormalizerErrorDoesNotInstallPartialResults(t *testing.T) 
 	require.Empty(t, store.GetChannelCheckpoints())
 
 	require.NotContains(t, sink.String(), "metaStore LoadFromCatalog done")
+	require.NotContains(t, sink.String(), "recovery metrics published")
 	// A retry without prefetch uses the same normalization and install path.
 	require.NoError(t, store.LoadFromCatalog(t.Context(), ids, nil))
 	logs := sink.String()

@@ -216,6 +216,7 @@ type MetaStore interface {
 	StartRecoveryRead(ctx context.Context, collectionIDs []int64) *RecoveryRead
 	LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error
 	LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error
+	PublishRecoveryMetrics(ctx context.Context)
 }
 
 type metaStore struct {
@@ -715,11 +716,16 @@ func (s *metaStore) StartRecoveryRead(ctx context.Context, collectionIDs []int64
 func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error {
 	read := s.StartRecoveryRead(ctx, collectionIDs)
 	defer read.Wait()
-	return s.LoadFromRecovery(ctx, normalize, read)
+	if err := s.LoadFromRecovery(ctx, normalize, read); err != nil {
+		return err
+	}
+	s.PublishRecoveryMetrics(ctx)
+	return nil
 }
 
 // LoadFromRecovery normalizes the complete read in place. Nothing is installed
-// until all collections have passed validation.
+// until all collections have passed validation. After success the caller
+// publishes recovery metrics alongside other read-only rebuilds.
 func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error {
 	record := timerecord.NewTimeRecorder("metaStore")
 	defer read.cancel()
@@ -777,14 +783,12 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNorma
 	s.segments.Store(next)
 	s.mu.Unlock()
 	installDuration := record.RecordSpan()
-	s.emitSegmentMetrics()
-	s.emitCheckpointMetrics()
 
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
 		mlog.Int("numSegments", next.len()),
 		mlog.Int("numCheckpoints", numCheckpoints),
 		mlog.Duration("waitForRead", waitDuration), mlog.Duration("normalize", normalizeDuration),
-		mlog.Duration("install", installDuration), mlog.Duration("publishMetrics", record.RecordSpan()),
+		mlog.Duration("install", installDuration),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
@@ -812,6 +816,16 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 		normalizeWith(segment, vchannels, prunable, false)
 	}
 	return nil
+}
+
+// PublishRecoveryMetrics finishes before runtime writers start updating gauges.
+func (s *metaStore) PublishRecoveryMetrics(ctx context.Context) {
+	record := timerecord.NewTimeRecorder("recoveryMetrics")
+	var wg sync.WaitGroup
+	wg.Go(s.emitCheckpointMetrics)
+	s.emitSegmentMetrics()
+	wg.Wait()
+	mlog.Info(ctx, "recovery metrics published", mlog.Duration("publishMetrics", record.ElapseSpan()))
 }
 
 func (s *metaStore) emitSegmentMetrics() {
