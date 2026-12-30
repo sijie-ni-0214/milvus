@@ -609,7 +609,7 @@ func TestRebuildSegmentMetadataRunsInParallel(t *testing.T) {
 		done <- mt.rebuildSegmentMetadata(func(yield func(*datapb.SegmentInfo) bool) {
 			started <- struct{}{}
 			<-release
-			yield(&datapb.SegmentInfo{ID: 42})
+			yield(&datapb.SegmentInfo{ID: 42, State: commonpb.SegmentState_Growing})
 		})
 	}()
 	for range 2 {
@@ -625,11 +625,8 @@ func TestRebuildSegmentMetadataRunsInParallel(t *testing.T) {
 	require.NotNil(t, mt.Segments.dcStateOf(42))
 }
 
-// TestRebuildFromStore covers the recovery path: segments loaded straight into
-// the shared store bypass SetSegment, so the compaction relations and the
-// per-segment transient state have to be seeded explicitly. Without it
-// SetIsCompacting silently does nothing and GetCompactionTo reports no
-// children, both of which only show up after a restart.
+// Recover compaction edges and growing flush times without allocating
+// transient state for immutable segments until their first update.
 func TestRebuildFromStore(t *testing.T) {
 	store := metacache.NewMetaStore(nil)
 	store.LoadSegments([]*datapb.SegmentInfo{
@@ -645,6 +642,10 @@ func TestRebuildFromStore(t *testing.T) {
 	assert.Empty(t, compactTos)
 
 	segments.RebuildFromStore(store.RangeAllSegments)
+	require.Nil(t, segments.dcStateOf(1))
+	require.Nil(t, segments.dcStateOf(2))
+	require.NotNil(t, segments.dcStateOf(3))
+	require.True(t, segments.GetSegment(2).LastFlushTime.IsZero())
 
 	compactTos, ok = segments.GetCompactionTo(1)
 	assert.True(t, ok)

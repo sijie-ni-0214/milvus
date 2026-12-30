@@ -177,7 +177,11 @@ func (s *SegmentsInfo) RebuildFromStore(segments iter.Seq[*datapb.SegmentInfo]) 
 		if len(segProto.GetCompactionFrom()) > 0 {
 			compacted = append(compacted, segProto)
 		}
-		s.dcState.Insert(segProto.GetID(), newDCSegmentState(segProto))
+		// Only growing segments need a nonzero flush time. fill treats a
+		// missing entry as zero and updateDCState seeds it on first write.
+		if segProto.GetState() == commonpb.SegmentState_Growing {
+			s.dcState.Insert(segProto.GetID(), newDCSegmentState(segProto))
+		}
 	}
 	s.updateCompactionTo(nil, compacted)
 }
