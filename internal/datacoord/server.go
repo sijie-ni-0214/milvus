@@ -555,12 +555,16 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) startDataCoord() {
+	started := time.Now()
 	s.startTaskScheduler()
+	mlog.Info(s.ctx, "datacoord task schedulers started", mlog.Duration("duration", time.Since(started)))
 	// Reconcile orphan import segments and re-enqueue in-flight import tasks
 	// before the checkers start and before the state turns Healthy: the scan
 	// must not race producers that persist a segment before its owner record
 	// (snapshot restore pre-registration, V2 import segment allocation).
+	started = time.Now()
 	s.importInspector.Reload()
+	mlog.Info(s.ctx, "datacoord import tasks reloaded", mlog.Duration("duration", time.Since(started)))
 	s.startServerLoop()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy

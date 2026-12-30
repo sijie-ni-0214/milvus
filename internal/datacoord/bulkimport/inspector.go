@@ -198,9 +198,9 @@ func (s *Inspector) reconcileOrphanImportSegments() {
 		}
 	}
 
-	// RangeReused overwrites the wrapper on each visit. Keep only orphan IDs.
+	// Collect IDs under the store read locks. Apply drops only after the walk.
 	var orphanIDs []int64
-	s.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+	s.meta.MetaStore.RangeAllSegments(func(segment *datapb.SegmentInfo) bool {
 		// Leave DroppedAt intact for segments already awaiting GC.
 		if !segment.GetIsImporting() || segment.GetState() == commonpb.SegmentState_Dropped {
 			return true
