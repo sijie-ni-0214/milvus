@@ -392,14 +392,24 @@ func segFormatLabel(seg *datapb.SegmentInfo) string {
 	return formats[0]
 }
 
+type segmentMetricKey struct {
+	state   commonpb.SegmentState
+	level   datapb.SegmentLevel
+	sorted  bool
+	version int64
+	format  string
+}
+
+func metricKeyOf(seg *datapb.SegmentInfo) segmentMetricKey {
+	return segmentMetricKey{seg.GetState(), seg.GetLevel(), seg.GetIsSorted(), seg.GetStorageVersion(), segFormatLabel(seg)}
+}
+
+func (k segmentMetricKey) labels() [5]string {
+	return [5]string{k.state.String(), k.level.String(), sortLabel(k.sorted), fmt.Sprint(k.version), k.format}
+}
+
 func segMetricLabels(seg *datapb.SegmentInfo) [5]string {
-	return [5]string{
-		seg.GetState().String(),
-		seg.GetLevel().String(),
-		sortLabel(seg.GetIsSorted()),
-		fmt.Sprint(seg.GetStorageVersion()),
-		segFormatLabel(seg),
-	}
+	return metricKeyOf(seg).labels()
 }
 
 // --- Collection methods ---
@@ -829,10 +839,10 @@ func (s *metaStore) PublishRecoveryMetrics(ctx context.Context) {
 }
 
 func (s *metaStore) emitSegmentMetrics() {
-	metrics.DataCoordNumSegments.Reset()
+	// Format labels once per series. File histograms still need every observation.
+	counts := make(map[segmentMetricKey]int)
 	s.segments.Load().rangeAllUnlocked(func(segment *datapb.SegmentInfo) {
-		labels := segMetricLabels(segment)
-		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Inc()
+		counts[metricKeyOf(segment)]++
 
 		if segment.State == commonpb.SegmentState_Flushed {
 			stats := segment.GetStats()
@@ -847,6 +857,11 @@ func (s *metaStore) emitSegmentMetrics() {
 			metrics.FlushedSegmentFileNum.WithLabelValues(metrics.DeleteFileLabel).Observe(float64(stats.GetDeltaBinlogCount()))
 		}
 	})
+	metrics.DataCoordNumSegments.Reset()
+	for key, count := range counts {
+		labels := key.labels()
+		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Set(float64(count))
+	}
 }
 
 func (s *metaStore) emitCheckpointMetrics() {

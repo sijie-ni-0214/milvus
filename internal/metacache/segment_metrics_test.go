@@ -176,3 +176,17 @@ func TestSegFormatLabel(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverySegmentMetricCounts(t *testing.T) {
+	defer metrics.DataCoordNumSegments.Reset()
+	store := NewMetaStore(nil)
+	a := &datapb.SegmentInfo{ID: 1, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1}
+	b := &datapb.SegmentInfo{ID: 2, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1}
+	c := &datapb.SegmentInfo{ID: 3, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true}
+	store.LoadSegments([]*datapb.SegmentInfo{a, b, c})
+	store.PublishRecoveryMetrics(t.Context())
+	assert.Equal(t, float64(2), numSegments(a))
+	assert.Equal(t, float64(1), numSegments(c))
+	store.RemoveSegment(1)
+	assert.Equal(t, float64(1), numSegments(b))
+}
