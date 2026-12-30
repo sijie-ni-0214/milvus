@@ -206,3 +206,28 @@ func TestLoadableProjectionSkipsNonPerSegmentPKIndex(t *testing.T) {
 	require.Len(t, loadable, 1)
 	require.Equal(t, int64(2), loadable[0].SegmentID)
 }
+
+type unexpectedProjectionIndexes struct{ SegmentIndexCatalog }
+
+func TestLoadableProjectionSkipsReadinessForAdmittedAndFlush(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	segments := NewSegmentsInfo(store)
+	for _, id := range []int64{2, 3} {
+		segment := &datapb.SegmentInfo{
+			ID: id, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: id}}}},
+		}
+		if id == 2 {
+			segment.CompactionFrom = []int64{1}
+		}
+		segments.SetSegment(id, NewSegmentInfo(segment))
+	}
+	// An embedded nil catalog fails the test on any index lookup.
+	m := &Meta{Ctx: t.Context(), MetaStore: store, Segments: segments, IndexCatalog: unexpectedProjectionIndexes{}}
+	previous := &viewpb.DataViewOfCollection{Shards: []*viewpb.DataViewOfShard{{Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 10, SegmentIds: []int64{2}}}}}}
+	got, err := m.LoadableProjection(t.Context(), 100, previous)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.ElementsMatch(t, []int64{2, 3}, []int64{got[0].SegmentID, got[1].SegmentID})
+}
