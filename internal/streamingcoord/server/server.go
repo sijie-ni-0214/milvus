@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -53,6 +54,7 @@ func (s *Server) initBasicComponent(ctx context.Context) (err error) {
 	futures := make([]*conc.Future[struct{}], 0)
 	futures = append(futures, conc.Go(func() (struct{}, error) {
 		s.logger.Info(ctx, "start recovery balancer...")
+		started := time.Now()
 		// Create a provider that reads channel names from configuration
 		// and collection metadata recovered by RootCoord.
 		provider := util.NewConfigChannelProviderWithPChannelStatsManager(channel.StaticPChannelStatsManager)
@@ -63,20 +65,21 @@ func (s *Server) initBasicComponent(ctx context.Context) (err error) {
 			return struct{}{}, err
 		}
 		balance.Register(balancer)
-		s.logger.Info(ctx, "recover balancer done")
+		s.logger.Info(ctx, "recover balancer done", mlog.Duration("duration", time.Since(started)))
 		return struct{}{}, nil
 	}))
 	// The broadcaster of msgstream is implemented on current streamingcoord to reduce the development complexity.
 	// So we need to recover it.
 	futures = append(futures, conc.Go(func() (struct{}, error) {
 		s.logger.Info(ctx, "start recovery broadcaster...")
+		started := time.Now()
 		broadcaster, err := broadcaster.RecoverBroadcaster(ctx)
 		if err != nil {
 			s.logger.Warn(ctx, "recover broadcaster failed", mlog.Err(err))
 			return struct{}{}, err
 		}
 		broadcast.Register(broadcaster)
-		s.logger.Info(ctx, "recover broadcaster done")
+		s.logger.Info(ctx, "recover broadcaster done", mlog.Duration("duration", time.Since(started)))
 		return struct{}{}, nil
 	}))
 	return conc.AwaitAll(futures...)

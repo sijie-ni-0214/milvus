@@ -168,10 +168,12 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		)
 	}
 
+	loadStart := time.Now()
 	loadConfigStore, err := loadmgr.RecoverLoadConfigStore(ctx, deps.loadConfigDependencies)
 	if err != nil {
 		return nil, err
 	}
+	mlog.Info(ctx, "querycoord load configs restored", mlog.Duration("duration", time.Since(loadStart)))
 	nodePublisher, err := nodeview.NewQueryNodePublisher(ctx, deps.queryNodeClient, deps.resourceGroupManager)
 	if err != nil {
 		return nil, err
@@ -179,6 +181,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	feedback := viewfeedback.New(loadConfigStore, deps.dataViewProvider)
 	watermarks := resourcewatermark.New()
 	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient, feedback, deps.pchannels, syncer.WithResourceWatermarks(watermarks))
+	registryStart := time.Now()
 	shardViewRegistry, err := coordview.RecoverShardViewRegistryWithDataViews(ctx, deps.queryViewCatalog, reliableSyncer, deps.dataViewProvider, loadConfigStore)
 	if err != nil {
 		nodePublisher.Close()
@@ -187,6 +190,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		return nil, err
 	}
 
+	mlog.Info(ctx, "querycoord shard view registry restored", mlog.Duration("duration", time.Since(registryStart)))
 	shardViewRegistry.SetResourceWatermarksReader(watermarks)
 	loadConfigStore.EnableGC()
 	balanceCache := cache.NewFromSources(balancer.DefaultBalanceConfig(), loadConfigStore, deps.dataViewProvider, shardViewRegistry, nodePublisher)
@@ -309,7 +313,12 @@ func newPrefetchedQueryViewCatalog(ctx context.Context, catalog queryview.QueryV
 	return &prefetchedQueryViewCatalog{
 		QueryViewCatalog: catalog,
 		prefetch: conc.Go(func() ([]*viewpb.QueryViewOfShard, error) {
-			return catalog.ListQueryViews(ctx)
+			started := time.Now()
+			views, err := catalog.ListQueryViews(ctx)
+			if err == nil {
+				mlog.Info(ctx, "QueryView recovery read done", mlog.Int("numViews", len(views)), mlog.Duration("duration", time.Since(started)))
+			}
+			return views, err
 		}),
 	}
 }

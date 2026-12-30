@@ -230,25 +230,33 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 	collectionSegIdxes := make([][]*model.SegmentIndex, len(collectionIDs))
 	g, ctx := errgroup.WithContext(recoveryCtx)
 	g.Go(func() error {
+		started := time.Now()
 		batches, err := metastore.ListIndexesForRecovery(ctx, m.Catalog, collectionIDs)
 		if err != nil {
 			mlog.Error(ctx, "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
 			return err
 		}
+		readDuration := time.Since(started)
+		installStart := time.Now()
 		for _, batch := range batches {
 			for _, fieldIndex := range batch {
 				m.updateCollectionIndex(fieldIndex)
 			}
 		}
+		mlog.Info(ctx, "field index recovery done", mlog.Int("numCollections", len(m.Indexes)),
+			mlog.Duration("read", readDuration), mlog.Duration("install", time.Since(installStart)))
 		return nil
 	})
 	g.Go(func() error {
+		started := time.Now()
 		if err := m.readSegmentIndexes(ctx, collectionIDs, collectionSegIdxes); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		readDuration := time.Since(started)
+		installStart := time.Now()
 		for _, segIdxes := range collectionSegIdxes {
 			for _, segIdx := range segIdxes {
 				// Recovery found a durable catalog row.
@@ -262,6 +270,8 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 				m.SegmentBuildInfo.AddForRecovery(segIdx)
 			}
 		}
+		mlog.Info(ctx, "segment index recovery done", mlog.Duration("read", readDuration),
+			mlog.Duration("install", time.Since(installStart)))
 		return nil
 	})
 	if err := g.Wait(); err != nil {

@@ -170,6 +170,7 @@ func (s *mixCoordImpl) Init() error {
 }
 
 func (s *mixCoordImpl) activateFunc() error {
+	activatedAt := time.Now()
 	mlog.Info(s.ctx, "mixCoord switch from standby to active, activating")
 	var err error
 	s.initOnce.Do(func() {
@@ -185,7 +186,7 @@ func (s *mixCoordImpl) activateFunc() error {
 	if err != nil {
 		return err
 	}
-	mlog.Info(s.ctx, "mixCoord startup success", mlog.String("address", s.session.GetAddress()))
+	mlog.Info(s.ctx, "mixCoord startup success", mlog.String("address", s.session.GetAddress()), mlog.Duration("duration", time.Since(activatedAt)))
 	s.enableExternalAccess()
 	return err
 }
@@ -224,18 +225,23 @@ func (s *mixCoordImpl) initInternal() error {
 	s.queryCoordServer.SetMetaView(s.metaStore)
 	s.fileResourceObserver = NewFileResourceObserver(s.ctx)
 
+	started := time.Now()
 	if err := s.streamingCoord.Start(s.ctx); err != nil {
 		mlog.Error(s.ctx, "streamCoord start failed", mlog.Err(err))
 		return err
 	}
 
+	mlog.Info(s.ctx, "streamingCoord recovery done", mlog.Duration("duration", time.Since(started)))
+
 	s.rootcoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	s.rootcoordServer.SetRecoveredCollectionIDsReporter(s.datacoordServer.StartMetaPrefetch)
 	defer s.datacoordServer.CloseMetaPrefetch()
+	started = time.Now()
 	if err := s.rootcoordServer.Init(); err != nil {
 		mlog.Error(s.ctx, "rootCoord init failed", mlog.Err(err))
 		return err
 	}
+	mlog.Info(s.ctx, "rootCoord initialization done", mlog.Duration("duration", time.Since(started)))
 	s.fileResourceObserver.InitProxy(s.rootcoordServer.GetProxyClientManager())
 
 	// RootCoord's MetaTable, loaded in Init, owns collection metadata.
@@ -247,10 +253,13 @@ func (s *mixCoordImpl) initInternal() error {
 	}
 	s.metaStore.SetCollectionSource(collectionSource)
 
+	started = time.Now()
 	if err := s.rootcoordServer.Start(); err != nil {
 		mlog.Error(s.ctx, "rootCoord start failed", mlog.Err(err))
 		return err
 	}
+
+	mlog.Info(s.ctx, "rootCoord start done", mlog.Duration("duration", time.Since(started)))
 
 	// Register a password verifier for /management/* HTTP basic auth: a mix
 	// coord process does not host the proxy package, where the verifier is
@@ -273,6 +282,7 @@ func (s *mixCoordImpl) initInternal() error {
 }
 
 func (s *mixCoordImpl) enableExternalAccess() {
+	started := time.Now()
 	// Register the callback dependencies before RootCoord callbacks, which may
 	// invoke DataCoord or QueryCoord callbacks while handling collection DDLs.
 	datacoord.RegisterDDLCallbacks(s.datacoordServer)
@@ -285,6 +295,7 @@ func (s *mixCoordImpl) enableExternalAccess() {
 		return
 	}
 	s.recoveryBarrier.Ready()
+	mlog.Info(s.ctx, "mixCoord recovery barrier opened", mlog.Duration("enableDuration", time.Since(started)))
 
 	// During recovery MixCoord would wait for these background scans to finish.
 	s.rootcoordServer.StartLegacyGC()
@@ -1702,30 +1713,40 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	// now so their cold etcd reads overlap DataCoord recovery.
 	s.queryCoordServer.StartMetaPrefetch()
 	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	started := time.Now()
 	if err := s.datacoordServer.Init(); err != nil {
 		return err
 	}
+	mlog.Info(s.ctx, "dataCoord initialization done", mlog.Duration("duration", time.Since(started)))
+	started = time.Now()
 	if err := broadcast.AttachDataViews(s.ctx, s.datacoordServer.BroadcastDataViews()); err != nil {
 		return err
 	}
+	mlog.Info(s.ctx, "broadcast DataView references restored", mlog.Duration("duration", time.Since(started)))
 	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	started = time.Now()
 	if err := s.queryCoordServer.Init(); err != nil {
 		return err
 	}
+	mlog.Info(s.ctx, "queryCoord initialization done", mlog.Duration("duration", time.Since(started)))
 	g, _ := errgroup.WithContext(s.ctx)
 
 	g.Go(func() error {
+		start := time.Now()
 		if err := s.datacoordServer.Start(); err != nil {
 			mlog.Error(s.ctx, "dataCoord start failed", mlog.Err(err))
 			return err
 		}
+		mlog.Info(s.ctx, "dataCoord start done", mlog.Duration("duration", time.Since(start)))
 		return nil
 	})
 	g.Go(func() error {
+		start := time.Now()
 		if err := s.queryCoordServer.Start(); err != nil {
 			mlog.Error(s.ctx, "queryCoord start failed", mlog.Err(err))
 			return err
 		}
+		mlog.Info(s.ctx, "queryCoord start done", mlog.Duration("duration", time.Since(start)))
 		return nil
 	})
 	if err := g.Wait(); err != nil {

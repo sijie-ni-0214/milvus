@@ -18,9 +18,11 @@ package datacoord
 
 import (
 	"context"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
 var _ metastore.CollectionScanner = (*Catalog)(nil)
@@ -41,7 +43,8 @@ func (kc *Catalog) WalkCollections(ctx context.Context, t *metastore.ModelType, 
 			bounds[i] = prefix + cut
 		}
 	}
-	return kv.WalkWithPrefixInRanges(ctx, kc.MetaKv, prefix, bounds, kc.paginationSize, func(slot int, k, v []byte) error {
+	started := time.Now()
+	err := kv.WalkWithPrefixInRanges(ctx, kc.MetaKv, prefix, bounds, kc.paginationSize, func(slot int, k, v []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -67,4 +70,8 @@ func (kc *Catalog) WalkCollections(ctx context.Context, t *metastore.ModelType, 
 		}
 		return visit(slot, value)
 	})
+	mlog.Info(ctx, "datacoord recovery prefix scan ended", mlog.String("prefix", prefix),
+		mlog.Int("plannedRanges", len(bounds)+1), mlog.Bool("probe", beforeDecode != nil),
+		mlog.Bool("completed", err == nil), mlog.Duration("duration", time.Since(started)))
+	return err
 }

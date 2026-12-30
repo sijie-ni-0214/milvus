@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 type CollectionRecoveryValidator func(ctx context.Context, collectionID int64) (recover bool, err error)
@@ -412,6 +413,7 @@ func RecoverManager(
 		}
 	}
 
+	record := timerecord.NewTimeRecorder("DataView recovery")
 	collections := make(map[int64]*recoveredCollection, len(views))
 	for _, view := range views {
 		if view == nil || view.GetDataVersion() == nil {
@@ -444,6 +446,7 @@ func RecoverManager(
 	}
 	slices.SortFunc(discovered, func(a, b *recoveredCollection) int { return cmp.Compare(a.id, b.id) })
 
+	groupDuration := record.RecordSpan()
 	validate := func(pending []*recoveredCollection) error {
 		return runRecoveryTasks(workers, len(pending), func(i int) error {
 			var err error
@@ -457,6 +460,7 @@ func RecoverManager(
 		return nil, err
 	}
 
+	validateDuration := record.RecordSpan()
 	live := make([]*recoveredCollection, len(liveCollectionIDs))
 	var liveOnly []*recoveredCollection
 	for i, collectionID := range liveCollectionIDs {
@@ -474,6 +478,7 @@ func RecoverManager(
 			manager.states[collection.id] = collection.state
 		}
 	}
+	prepareDuration := record.RecordSpan()
 	// Load every recoverable Collection and delete the snapshots of the rest.
 	if err := runRecoveryTasks(workers, len(discovered), func(i int) error {
 		collection := discovered[i]
@@ -494,6 +499,7 @@ func RecoverManager(
 		return nil, err
 	}
 
+	restoreDuration := record.RecordSpan()
 	// Validate the live Collections without a snapshot before reconciliation
 	// persists anything. Collection lifecycle DDLs cannot run before recovery
 	// completes, so a discovered Collection keeps its answer from above.
@@ -501,6 +507,7 @@ func RecoverManager(
 		return nil, err
 	}
 
+	validateLiveDuration := record.RecordSpan()
 	// Recovery reconciliation: SegmentMeta is the source of truth. Rebuild
 	// every recoverable live Collection's snapshot from the projection so a
 	// Collection that predates DataView management gets its first snapshot and
@@ -546,6 +553,7 @@ func RecoverManager(
 		reconcile(live[i])
 		return nil
 	})
+	reconcileDuration := record.RecordSpan()
 	// Publish what reconciliation did not. Nothing drops a state before
 	// RecoverManager returns, so a prepared latest entry is already published.
 	for _, state := range manager.states {
@@ -557,6 +565,12 @@ func RecoverManager(
 	}
 	// Failed recovery attempts must not leave a worker retaining their
 	// snapshots and SegmentMeta projection until the server context ends.
+	mlog.Info(ctx, "DataView recovery stages done",
+		mlog.Int("workers", workers), mlog.Int("discovered", len(discovered)), mlog.Int("live", len(live)), mlog.Int("liveOnly", len(liveOnly)),
+		mlog.Duration("group", groupDuration), mlog.Duration("validate", validateDuration),
+		mlog.Duration("prepare", prepareDuration), mlog.Duration("restore", restoreDuration),
+		mlog.Duration("validateLive", validateLiveDuration), mlog.Duration("reconcile", reconcileDuration),
+		mlog.Duration("publish", record.RecordSpan()))
 	manager.startWorker()
 	return manager, nil
 }

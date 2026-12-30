@@ -736,6 +736,7 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNorma
 	if err := read.await(ctx); err != nil {
 		return err
 	}
+	waitDuration := record.RecordSpan()
 	err := read.forEachCollection(ctx, func(ctx context.Context, slot int, id int64) error {
 		return s.normalizeCollectionSegments(ctx, id, read.segments[slot], normalize)
 	})
@@ -743,6 +744,7 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNorma
 		return err
 	}
 
+	normalizeDuration := record.RecordSpan()
 	// Build the complete table before publishing it to readers.
 	next := newSegmentTable()
 	var rows int
@@ -774,12 +776,15 @@ func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNorma
 	s.checkpoints = read.checkpoints
 	s.segments.Store(next)
 	s.mu.Unlock()
+	installDuration := record.RecordSpan()
 	s.emitSegmentMetrics()
 	s.emitCheckpointMetrics()
 
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
 		mlog.Int("numSegments", next.len()),
 		mlog.Int("numCheckpoints", numCheckpoints),
+		mlog.Duration("waitForRead", waitDuration), mlog.Duration("normalize", normalizeDuration),
+		mlog.Duration("install", installDuration), mlog.Duration("publishMetrics", record.RecordSpan()),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }

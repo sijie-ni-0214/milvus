@@ -232,7 +232,11 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	var g errgroup.Group
 	g.Go(func() error {
 		var err error
+		started := time.Now()
 		indexCatalog, protection, err = loadDomainMetas(ctx, collectionIDs)
+		if err == nil {
+			mlog.Info(ctx, "datacoord domain metadata ready", mlog.Duration("duration", time.Since(started)))
+		}
 		return err
 	})
 
@@ -262,6 +266,7 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	}
 
 	// Group recovery needs segment levels to exempt L0 superseded parents.
+	groupsStart := time.Now()
 	scg, stag, sup, loadErr := mt.loadSegmentChangeGroups(ctx)
 	if loadErr != nil {
 		return nil, loadErr
@@ -270,6 +275,7 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
+	mlog.Info(ctx, "segment change groups restored", mlog.Duration("duration", time.Since(groupsStart)))
 
 	initialized = true
 	return mt, nil
@@ -280,12 +286,19 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 func (m *Meta) rebuildSegmentMetadata(segments iter.Seq[*datapb.SegmentInfo]) error {
 	var rebuild errgroup.Group
 	rebuild.Go(func() error {
+		started := time.Now()
 		m.Segments.RebuildFromStore(segments)
+		mlog.Info(m.Ctx, "segment relationships rebuilt", mlog.Duration("duration", time.Since(started)))
 		return nil
 	})
 	if m.IndexCatalog != nil {
 		rebuild.Go(func() error {
-			return m.IndexCatalog.UseSegmentSummaries(m.MetaStore, segments)
+			started := time.Now()
+			if err := m.IndexCatalog.UseSegmentSummaries(m.MetaStore, segments); err != nil {
+				return err
+			}
+			mlog.Info(m.Ctx, "segment index summaries rebuilt", mlog.Duration("duration", time.Since(started)))
+			return nil
 		})
 	}
 	return rebuild.Wait()

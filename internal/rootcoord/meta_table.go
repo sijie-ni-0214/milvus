@@ -286,10 +286,12 @@ func (mt *MetaTable) reload() error {
 	for _, db := range mt.dbName2Meta {
 		dbIDs = append(dbIDs, db.ID)
 	}
+	databaseDuration := record.RecordSpan()
 	collectionsByDB, err := mt.catalog.ListCollectionsForRecovery(mt.ctx, dbIDs, typeutil.MaxTimestamp)
 	if err != nil {
 		return err
 	}
+	collectionsRead := record.RecordSpan()
 	// Every recovered collection is indexed below; size the indexes once.
 	recoveredCollections := 0
 	for _, collections := range collectionsByDB {
@@ -356,6 +358,7 @@ func (mt *MetaTable) reload() error {
 			mlog.Duration("dur", time.Since(start)))
 	}
 
+	indexDuration := record.RecordSpan()
 	// recover aliases from db namespace
 	for dbName, db := range mt.dbName2Meta {
 		mt.aliases.createDbIfNotExist(dbName)
@@ -370,6 +373,7 @@ func (mt *MetaTable) reload() error {
 
 	mt.rebuildAvailableCollectionCountLocked()
 
+	aliasDuration := record.RecordSpan()
 	mlog.Info(mt.ctx, "rootcoord start to recover the channel stats for streaming coord balancer")
 	vchannels := make([]string, 0, len(mt.collID2Meta)*2)
 	for _, coll := range mt.collID2Meta {
@@ -378,6 +382,7 @@ func (mt *MetaTable) reload() error {
 		}
 	}
 	channel.RecoverPChannelStatsManager(vchannels)
+	channelDuration := record.RecordSpan()
 
 	// reload file resources
 	resources, version, err := mt.catalog.ListFileResource(mt.ctx)
@@ -393,7 +398,10 @@ func (mt *MetaTable) reload() error {
 	mt.fileResourceVersion = version
 
 	metrics.RootCoordNumOfDatabases.Set(float64(len(mt.dbName2Meta)))
-	mlog.Info(mt.ctx, "RootCoord meta table reload done", mlog.Duration("duration", record.ElapseSpan()))
+	mlog.Info(mt.ctx, "RootCoord meta table reload done",
+		mlog.Duration("databases", databaseDuration), mlog.Duration("collectionRead", collectionsRead), mlog.Duration("collectionIndex", indexDuration),
+		mlog.Duration("aliasesAndCounts", aliasDuration), mlog.Duration("channelStats", channelDuration),
+		mlog.Duration("fileResources", record.RecordSpan()), mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 

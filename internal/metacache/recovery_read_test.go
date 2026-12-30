@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	dccatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -244,6 +245,7 @@ func TestRecoveryRead_CancelAndWaitWithoutConsumer(t *testing.T) {
 }
 
 func TestRecoveryRead_NormalizerErrorDoesNotInstallPartialResults(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
 	withReadConcurrency(t, "1")
 	catalog := mocks.NewGenericCatalog(t)
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
@@ -270,8 +272,14 @@ func TestRecoveryRead_NormalizerErrorDoesNotInstallPartialResults(t *testing.T) 
 	require.Empty(t, store.GetAllSegments())
 	require.Empty(t, store.GetChannelCheckpoints())
 
+	require.NotContains(t, sink.String(), "metaStore LoadFromCatalog done")
 	// A retry without prefetch uses the same normalization and install path.
 	require.NoError(t, store.LoadFromCatalog(t.Context(), ids, nil))
+	logs := sink.String()
+	require.Equal(t, 1, strings.Count(logs, "metaStore LoadFromCatalog done"))
+	for _, field := range []string{"waitForRead", "normalize", "install", "publishMetrics"} {
+		require.Contains(t, logs, "["+field+"=")
+	}
 	require.Len(t, store.GetAllSegments(), len(ids))
 	require.EqualValues(t, 42, store.GetChannelCheckpoint("ch-1").GetTimestamp())
 }

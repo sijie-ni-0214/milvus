@@ -21,11 +21,13 @@ import (
 	"iter"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -55,10 +57,19 @@ func StartRecoveryRead(ctx context.Context, catalog metastore.GenericCatalog, ch
 	}
 	g, gctx := errgroup.WithContext(readCtx)
 	g.Go(func() error {
-		return r.readSegments(gctx, catalog, chunkManagerRootPath)
+		started := time.Now()
+		if err := r.readSegments(gctx, catalog, chunkManagerRootPath); err != nil {
+			return err
+		}
+		mlog.Info(gctx, "segment recovery read done", mlog.Int("numCollections", len(r.collectionIDs)), mlog.Duration("duration", time.Since(started)))
+		return nil
 	})
 	g.Go(func() (err error) {
+		started := time.Now()
 		r.checkpoints, err = metastore.ListChannelCheckpoints(gctx, catalog)
+		if err == nil {
+			mlog.Info(gctx, "channel checkpoint recovery read done", mlog.Int("numCheckpoints", len(r.checkpoints)), mlog.Duration("duration", time.Since(started)))
+		}
 		return err
 	})
 	r.done = conc.Go(func() (struct{}, error) {

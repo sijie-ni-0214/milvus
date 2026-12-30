@@ -82,6 +82,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -815,7 +816,11 @@ func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.Chun
 		g.Go(func() error {
 			var err error
 			if len(prefetched) == 1 && prefetched[0] != nil {
+				started := time.Now()
 				out.indexMeta, err = prefetched[0].Await()
+				if err == nil {
+					mlog.Info(ctx, "datacoord index prefetch joined", mlog.Duration("duration", time.Since(started)))
+				}
 			} else {
 				out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
 			}
@@ -868,7 +873,11 @@ func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.Chun
 
 		g.Go(func() error {
 			var err error
+			started := time.Now()
 			out.snapshotMeta, err = snapshot.NewSnapshotMeta(ctx, catalog, chunkManager)
+			if err == nil {
+				mlog.Info(ctx, "datacoord snapshot metadata restored", mlog.Duration("duration", time.Since(started)))
+			}
 			return err
 		})
 
@@ -909,7 +918,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	)
 	go func() {
 		defer close(listed)
+		started := time.Now()
 		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
+		if listedErr == nil {
+			mlog.Info(listCtx, "DataView recovery read done", mlog.Int("numViews", len(listedViews)), mlog.Duration("duration", time.Since(started)))
+		}
 	}()
 	defer func() {
 		cancelList()
@@ -919,12 +932,14 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
+	record := timerecord.NewTimeRecorder("datacoord recovery")
 	prefetched := s.metaPrefetch.Swap(nil)
 	defer func() { prefetched.close() }()
 	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
 		prefetched.close()
 		prefetched = nil
 	}
+	mlog.Info(s.ctx, "datacoord recovery inputs ready", mlog.Bool("prefetched", prefetched != nil), mlog.Duration("duration", record.RecordSpan()))
 	reloadEtcdFn := func() error {
 		var (
 			err error
@@ -950,6 +965,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if err := retry.Do(s.ctx, reloadEtcdFn, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
 	}
+	mlog.Info(s.ctx, "datacoord segment and domain metadata restored", mlog.Duration("duration", record.RecordSpan()))
 	recoveredMeta.PartitionStats = recoveredDomainMetas.partitionStatsMeta
 	defer func() {
 		if s.meta != recoveredMeta {
@@ -965,6 +981,8 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	mlog.Info(s.ctx, "datacoord import metadata restored", mlog.Duration("duration", record.RecordSpan()))
+
 	// Collections come from RootCoord's MetaTable through the shared
 	// CollectionSource. Recover DataViews for live collections only, as the
 	// ShowCollections walk this replaced did.
@@ -976,11 +994,13 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	mlog.Info(s.ctx, "segment change groups reconciled", mlog.Duration("duration", record.RecordSpan()))
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
 		return c.ID, c.VChannelNames
 	})
+	mlog.Info(s.ctx, "DataView recovery inputs prepared", mlog.Duration("duration", record.RecordSpan()))
 	var manager dataview.Manager
 	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
@@ -1010,6 +1030,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 				cancel()
 			}
 		}()
+		started := time.Now()
 		manager, err = dataview.RecoverManager(
 			recoveryCtx,
 			s.catalog,
@@ -1022,6 +1043,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err != nil {
 			return err
 		}
+		mlog.Info(s.ctx, "DataView manager restored", mlog.Duration("duration", time.Since(started)))
 		// RecoverManager's general rebuild is best-effort. Group recovery
 		// requires a confirmed snapshot before exposing the recovered meta.
 		if err := recoveredMeta.ReconcileSegmentChangeDataViews(s.ctx, manager); err != nil {
@@ -1033,6 +1055,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
 	}
+	mlog.Info(s.ctx, "DataView recovery and reconciliation done", mlog.Duration("duration", record.RecordSpan()))
 	// Publish only fully recovered metadata. A failed later phase must not
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
@@ -1044,6 +1067,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	s.dataViewManager = manager
 	s.watchCollectionMetrics()
 	s.watchCollectionAlters()
+	mlog.Info(s.ctx, "datacoord metadata ready", mlog.Duration("publish", record.RecordSpan()), mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 

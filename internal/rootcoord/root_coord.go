@@ -478,6 +478,7 @@ func (c *Core) initInternal() error {
 
 	c.UpdateStateCode(commonpb.StateCode_Initializing)
 
+	allocatorStart := time.Now()
 	if err := c.initIDAllocator(initCtx); err != nil {
 		return err
 	}
@@ -490,6 +491,7 @@ func (c *Core) initInternal() error {
 	// windows. Keep advancing physical time while metadata is recovered.
 	c.startServerLoop()
 	close(c.allocatorsReady)
+	mlog.Info(initCtx, "rootCoord allocators ready", mlog.Duration("duration", time.Since(allocatorStart)))
 
 	if err := c.initMetaTable(initCtx); err != nil {
 		return err
