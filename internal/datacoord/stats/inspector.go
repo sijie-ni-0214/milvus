@@ -157,7 +157,6 @@ func (si *Inspector) Start() {
 	go si.forwardStatsBuildCh(si.ctx)
 	si.warnDeprecatedThrottleConfigs()
 	si.ReloadFromMeta()
-	si.requeuePendingStatsSegments(si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)...)
 	si.loopWg.Add(2)
 	go si.triggerStatsTaskLoop()
 	go si.cleanupStatsTasksLoop()
@@ -232,6 +231,13 @@ func (si *Inspector) ReloadFromMeta() {
 func (si *Inspector) triggerStatsTaskLoop() {
 	mlog.Info(si.ctx, "start checkStatsTaskLoop...")
 	defer si.loopWg.Done()
+
+	// Only durable tasks must be restored before Start returns. Seed the
+	// periodic reconciliation here, before processing queued notifications.
+	started := time.Now()
+	candidates := si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)
+	si.requeuePendingStatsSegments(candidates...)
+	mlog.Info(si.ctx, "initial stats candidates scanned", mlog.Int("candidates", len(candidates)), mlog.Duration("duration", time.Since(started)))
 
 	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
@@ -343,6 +349,9 @@ func (si *Inspector) needStatsTask(segment *meta.SegmentInfo, fields statsFields
 func (si *Inspector) getStatsCandidateSegments(ctx context.Context, collections ...*meta.CollectionInfo) []UniqueID {
 	var segIDs []UniqueID
 	for _, collection := range collections {
+		if ctx.Err() != nil {
+			break
+		}
 		fields := getStatsFields(collection)
 		fields.staged = si.mt.StagedSegmentMembers(collection.ID)
 		// No field to build stats for means no candidate segment, so skip the
